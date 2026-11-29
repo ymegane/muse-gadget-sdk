@@ -110,8 +110,10 @@ BOARDS = {
     "M5Stack AtomS3 + Atomic Voice Base": "atoms3",
     "M5Stack StickC Plus2": "plus2",
     "M5Stack StopWatch": "stopwatch",
+    "M5Stack TriviaPOD": "triviapod",
     "Seeed XIAO ESP32-S3 1.47 Touch Display": "xiao147",
     "M5Stack CoreS3": "cores3",
+    "M5Stack CoreS3 Lite": "cores3lite",
     "M5Stack Core2": "core2",
     "Freenove FNK0104B": "fnk0104b",
     "Guition JC3248W535": "jc3248w535",
@@ -127,7 +129,7 @@ BOARDS = {
     "VIEWE SmartRing-Plus": "smartring-plus",
     "Waveshare ESP32-S3-Touch-LCD-3.5": "s3lcd35",
 }
-CHAT_BOARDS = ("k10", "s3", "s3n", "s3-18", "s3-216", "s3-206", "185b", "185c", "143c", "143", "146", "lilygo175", "aipi", "atk-box", "atk-box2", "box3", "sticks3", "watcher", "stopwatch", "xiao147", "cores3", "crowpanel-43", "core2", "fnk0104b", "jc3248w535", "lcd7", "lcd128", "lcd349", "spotpear", "vn183", "echoear", "p4lcd35", "rorolee", "lcd19", "smartring-plus", "s3lcd35")
+CHAT_BOARDS = ("k10", "s3", "s3n", "s3-18", "s3-216", "s3-206", "185b", "185c", "143c", "143", "146", "lilygo175", "aipi", "atk-box", "atk-box2", "box3", "sticks3", "watcher", "stopwatch", "triviapod", "xiao147", "cores3", "cores3lite", "crowpanel-43", "core2", "fnk0104b", "jc3248w535", "lcd7", "lcd128", "lcd349", "spotpear", "vn183", "echoear", "p4lcd35", "rorolee", "lcd19", "smartring-plus", "s3lcd35")
 
 
 class Stop(Exception):
@@ -169,11 +171,11 @@ def check_board(st):
     # Either reaches the Muse's VM, as muse_hatch_configured() says.
     if not hatch.get("token") and not dev.get("link", {}).get("paired"):
         raise Stop(f"Your {name} isn't connected to your Muse: it isn't paired in the Muse app and has "
-                   "no device token. Pair it in the Muse app, or set a device token from your phone "
-                   "(tools/muse/ble_setup.html), then run this again.", 3)
+                   "no device token. Pair it in the Muse app (or set a device token with the setup page on test "
+                   "builds), then run this again.", 3)
     if wifi.get("state") != "connected":
-        raise Stop(f"Your {name} isn't on Wi-Fi ({wifi.get('state', 'unknown')}). Set it up from your phone "
-                   "(tools/muse/ble_setup.html) or over USB with '>wifi.ssid=NAME', '>wifi.pass=PASSWORD' "
+        raise Stop(f"Your {name} isn't on Wi-Fi ({wifi.get('state', 'unknown')}). Set it up in the Muse app "
+                   "(or the setup page on test builds) or over USB with '>wifi.ssid=NAME', '>wifi.pass=PASSWORD' "
                    "and '>wifi.connect', then run this again.", 3)
 
 
@@ -223,7 +225,8 @@ def ask(board, text, what):
     except chat.BoardError as e:
         if "NOT SET UP" in str(e) or "CAN'T REACH" in str(e):   # older firmware too
             raise Stop(f"{e}. The board can't reach your Muse: check it's paired in the Muse app, or check "
-                       "its device token (and VM, if set) in tools/muse/ble_setup.html, then run this again.", 3)
+                       "its device token (and VM, if set) over USB (or the setup page on test builds), then "
+                       "run this again.", 3)
         raise
     finally:
         if got[0]:
@@ -341,6 +344,12 @@ def copy_tree(dest):
 PROFILE_ENV = (("MUSE_VIDEO", "-video"), ("MUSE_MIRROR", "-mirror"), ("MUSE_BENCH", "-bench"))
 
 
+def profile_on(var):
+    """Whether board.sh takes the build option `var`: MUSE_BENCH only at 1, the others when set and not empty."""
+    value = os.environ.get(var)
+    return value == "1" if var == "MUSE_BENCH" else bool(value)
+
+
 def build_dir(key, root=ROOT):
     """board.sh's build directory for `key`: build-muse-PROFILE, then the enabled
     -video, -mirror and -bench suffixes in that order."""
@@ -348,7 +357,7 @@ def build_dir(key, root=ROOT):
         m = re.search(rf"^\s*{re.escape(key)}\)\s+profile=([\w.-]+);", f.read(), re.M)
     if not m:
         raise Stop(f"tools/muse/board.sh has no board {key}.", 2)
-    return f"build-muse-{m.group(1)}" + "".join(s for var, s in PROFILE_ENV if os.environ.get(var))
+    return f"build-muse-{m.group(1)}" + "".join(s for var, s in PROFILE_ENV if profile_on(var))
 
 
 def build_candidate(src, key, work):
