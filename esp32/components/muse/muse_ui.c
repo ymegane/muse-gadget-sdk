@@ -1915,7 +1915,7 @@ static void build_screen(void)
 #if CONFIG_HOMEHUB_DASHBOARD
         /* The dashboard, one swipe left of Settings (muse_dashboard.c). */
         s_settings = lv_tileview_add_tile(s_tv, settings_col, 0, LV_DIR_HOR);
-        muse_dashboard_build(lv_tileview_add_tile(s_tv, settings_col + 1, 0, LV_DIR_RIGHT), s_w, s_h);
+        muse_dashboard_build(lv_tileview_add_tile(s_tv, settings_col + 1, 0, LV_DIR_LEFT), s_w, s_h);
 #else
         s_settings = lv_tileview_add_tile(s_tv, settings_col, 0, LV_DIR_LEFT);
 #endif
