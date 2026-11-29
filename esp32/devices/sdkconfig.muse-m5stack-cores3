@@ -87,3 +87,24 @@ CONFIG_MUSE_UI_THEME=y
 CONFIG_MUSE_EMOJI=y
 # Keep resending a voice note that did not reach Muse (Wi-Fi drops) until it lands.
 CONFIG_MUSE_RESEND_NOTES=y
+
+# The paired Muse avatar as a home avatar source (as devices/sdkconfig.muse-avatar-sync).
+CONFIG_MUSE_AVATAR_SYNC=y
+
+# WebAssembly apps (app.run, Settings > Apps), as devices/sdkconfig.muse-apps,
+# always on for this board rather than in a separate MUSE_APPS=1 build.
+CONFIG_MUSE_WASM_APPS=y
+CONFIG_WAMR_BUILD_RELEASE=y
+CONFIG_WAMR_ENABLE_INTERP=y
+CONFIG_WAMR_INTERP_FAST=y
+CONFIG_WAMR_INTERP_LOADER_NORMAL=y
+CONFIG_WAMR_ENABLE_AOT=n
+CONFIG_WAMR_ENABLE_LIBC_BUILTIN=n
+CONFIG_WAMR_ENABLE_LIBC_WASI=n
+CONFIG_WAMR_ENABLE_LIB_PTHREAD=n
+CONFIG_WAMR_ENABLE_MULTI_MODULE=n
+CONFIG_WAMR_ENABLE_SHARED_MEMORY=n
+CONFIG_LV_FONT_MONTSERRAT_48=y
+CONFIG_LV_USE_LODEPNG=y
+CONFIG_LV_USE_TJPGD=y
+CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM=y
