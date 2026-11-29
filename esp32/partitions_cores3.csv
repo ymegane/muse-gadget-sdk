@@ -17,8 +17,11 @@
 # slots instead of 4 MB: with the dashboard, the CJK font, emoji, WebAssembly
 # apps and avatar sync its image is about 3.9 MB. nvs, otadata and phy_init
 # stay where partitions_muse.csv has them, so flashing this table over that one
-# keeps the NVS (pairing, SDK token, settings). Everything after ota_0 moves:
-# the apps and files LittleFS partitions are formatted again on first mount.
+# keeps the NVS (pairing, SDK token, settings). Everything after ota_0 moves.
+# apps is formatted again on first mount, but files (main/avatar_files.c) is
+# only formatted when blank: after switching tables, erase it once with
+# `esptool erase-region 0xC30000 0x3D0000`, or the old table's leftovers there
+# fail to mount.
 # There is no mg_queue (BLE gadget audio only), and files takes the rest.
 # An update over the air keeps a board's table: flash this one over USB.
 nvs,       data, nvs,     0x11000,  0xC000,
