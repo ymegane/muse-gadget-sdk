@@ -80,3 +80,10 @@ CONFIG_CAMERA_XCLK_USE_LEDC=y
 # With Wi-Fi, BLE and the UI up, the largest free DMA-capable block is about
 # 21 KB, so the 32 KB default fails with "no mem for CAM DVP DMA receive buffer".
 CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=16384
+
+# Settings > Appearance: Automatic, Dark or Light (as devices/sdkconfig.muse-ui-theme).
+CONFIG_MUSE_UI_THEME=y
+# Colour emoji in captions (about 150 KB of flash); falls back after the CJK font.
+CONFIG_MUSE_EMOJI=y
+# Keep resending a voice note that did not reach Muse (Wi-Fi drops) until it lands.
+CONFIG_MUSE_RESEND_NOTES=y
