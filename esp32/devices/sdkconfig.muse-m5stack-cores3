@@ -110,3 +110,8 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 CONFIG_LV_USE_LODEPNG=y
 CONFIG_LV_USE_TJPGD=y
 CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM=y
+
+# With the dashboard, camera, apps and avatar sync, internal RAM sat near 30 KB
+# free after boot, under the 48 KB avatar sync waits for (main/avatar_sync.c).
+# Allocations above 1 KB without explicit caps go to PSRAM instead.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
