@@ -33,6 +33,16 @@ menu "Muse"
             default and can be selected without restarting. Requires PSRAM
             for bounded image decoding. Initially validated on the 1.75C.
 
+    config MUSE_AVATAR_SYNC_PSRAM_RESERVE_KB
+        int "PSRAM left free while an avatar downloads (KB)"
+        depends on MUSE_AVATAR_SYNC
+        range 128 4096
+        default 1024
+        help
+            Avatar sync starts a download only when PSRAM has the 1.5 MB
+            decode budget free plus this much for everything else. Boards
+            that keep a large firmware image in PSRAM (XIP) can lower it.
+
     config MUSE_AVATAR_ANIMATIONS
         bool "Experimental phone-avatar clip playback"
         depends on MUSE_AVATAR_SYNC && IDF_TARGET_ESP32S3
