@@ -59,7 +59,9 @@ CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 
 # Keep the BSP's SPI transfer allocation and our LVGL buffers small.
 CONFIG_BSP_LCD_DRAW_BUF_HEIGHT=10
-CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=y
+# One draw buffer, not two: frees about 6 KB of internal DMA RAM, which avatar
+# sync needs (it waits for 48 KB free internal RAM).
+CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=n
 
 # Japanese, Chinese and Korean captions (Unifont, about 1.2 MB of flash;
 # the 4 MB app slots have room).
