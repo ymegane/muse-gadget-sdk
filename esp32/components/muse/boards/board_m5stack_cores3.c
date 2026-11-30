@@ -76,12 +76,15 @@ static esp_err_t init(void)
 
 static lv_display_t *display_start(lv_indev_t **touch)
 {
-    /* Two 6.4 KB internal DMA buffers, not the BSP's default full-height one.
-     * Its LVGL port supplies byte swapping and the panel/touch orientation. */
+    /* 6.4 KB internal DMA strips (two unless CONFIG_BSP_LCD_DRAW_BUF_DOUBLE is
+     * off), not the BSP's default full-height one. Its LVGL port supplies byte
+     * swapping and the panel/touch orientation. */
     bsp_display_cfg_t cfg = {
         .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
         .buffer_size = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT,
+#if CONFIG_BSP_LCD_DRAW_BUF_DOUBLE
         .double_buffer = true,
+#endif
         .flags = { .buff_dma = true, .buff_spiram = false },
     };
     cfg.lvgl_port_cfg.task_affinity = MUSE_UI_CORE;

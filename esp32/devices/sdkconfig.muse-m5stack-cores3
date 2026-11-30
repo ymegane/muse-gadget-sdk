@@ -59,7 +59,9 @@ CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
 
 # Keep the BSP's SPI transfer allocation and our LVGL buffers small.
 CONFIG_BSP_LCD_DRAW_BUF_HEIGHT=10
-CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=y
+# One draw buffer, not two: frees about 6 KB of internal DMA RAM, which avatar
+# sync needs (it waits for 48 KB free internal RAM).
+CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=n
 
 # Japanese, Chinese and Korean captions (Unifont, about 1.2 MB of flash;
 # the 4 MB app slots have room).
@@ -110,3 +112,21 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 CONFIG_LV_USE_LODEPNG=y
 CONFIG_LV_USE_TJPGD=y
 CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM=y
+
+# With the dashboard, camera, apps and avatar sync, internal RAM sat near 30 KB
+# free after boot, under the 48 KB avatar sync waits for (main/avatar_sync.c).
+# Allocations above 512 bytes without explicit caps go to PSRAM instead, and
+# Wi-Fi keeps fewer resident RX buffers (the dynamic ones grow on demand; the
+# RX block-ack window may be at most twice the static count), as on the AI
+# Passport profile.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=5
+CONFIG_ESP_WIFI_RX_BA_WIN=6
+
+# The XIP image takes about 3.8 MB of the 8 MB PSRAM, and after Link and the
+# Muse VM connect about 1.9 MB is left, under the 2.5 MB avatar sync wants
+# before a download (1.5 MB decode budget + 1 MB reserve). Smaller voice
+# buffers (replies arrive as text, so the 512 KB speech buffer sat unused)
+# free about 600 KB, and a 512 KB reserve leaves room to spare.
+CONFIG_MUSE_HATCH_COMPACT_BUFFERS=y
+CONFIG_MUSE_AVATAR_SYNC_PSRAM_RESERVE_KB=512
