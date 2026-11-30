@@ -113,5 +113,10 @@ CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM=y
 
 # With the dashboard, camera, apps and avatar sync, internal RAM sat near 30 KB
 # free after boot, under the 48 KB avatar sync waits for (main/avatar_sync.c).
-# Allocations above 1 KB without explicit caps go to PSRAM instead.
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+# Allocations above 512 bytes without explicit caps go to PSRAM instead, and
+# Wi-Fi keeps fewer resident RX buffers (the dynamic ones grow on demand; the
+# RX block-ack window may be at most twice the static count), as on the AI
+# Passport profile.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=5
+CONFIG_ESP_WIFI_RX_BA_WIN=6
