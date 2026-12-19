@@ -47,6 +47,10 @@ CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+# Long-lived app task stacks (Noise session, keeper, scan, boot) in PSRAM, as on the
+# S3 1.75C/2.06: XIP keeps the cache on during flash writes. Tasks that map flash
+# stay internal (components/muse_restart/Kconfig). Avatar sync needs the headroom.
+CONFIG_MUSE_STACKS_IN_PSRAM=y
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
@@ -97,7 +101,7 @@ CONFIG_MUSE_AVATAR_SYNC=y
 # Pixel-art packs made from the synced avatar (docs/pixel-avatars.md). Data stays in
 # PSRAM; off until pixel.on or install enables it.
 CONFIG_MUSE_PIXEL_AVATAR=y
-# Its never-ending worker's 6 KB stack in PSRAM, so avatar sync keeps its 48 KB internal.
+# Its never-ending worker's 6 KB stack in PSRAM too (default with the option above).
 CONFIG_MUSE_PIXEL_WORKER_PSRAM_STACK=y
 
 # WebAssembly apps (app.run, Settings > Apps), as devices/sdkconfig.muse-apps,
