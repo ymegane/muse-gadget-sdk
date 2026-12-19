@@ -29,6 +29,7 @@
 #include "mg_face.h"
 #endif
 #include "esp_heap_caps.h"
+#include "muse_stack.h"
 #include "esp_timer.h"
 #include "mbedtls/md.h"
 #include "mbedtls/platform_util.h"
@@ -67,7 +68,9 @@ static bool pixel_source(void) {return true;}
 #define RESERVE (1024*1024)
 #define OWNER_TEXT_MAX 4096
 #define CACHE_WAIT_MS 5000
-/* The worker that never ends (avatar sync, or no PSRAM stacks): internal, as ever. */
+/* The worker that never ends (avatar sync, or no PSRAM stacks): internal, unless
+ * CONFIG_MUSE_STACKS_IN_PSRAM lets muse_task_create() put its stack in PSRAM (it
+ * writes LittleFS and NVS, never maps flash; TCB stays internal). */
 #define WORKER_CAPS (MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)
 #define WORKER_STACK 6144
 /* Without avatar sync, where flash writes keep the cache on: a shown pack
@@ -675,7 +678,11 @@ static void kick(void) {
 #if PIXEL_WORKER_PARKS
             bool started=worker_start();
 #else
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+            bool started=muse_task_create(worker,"pixel_avatar",WORKER_STACK,NULL,2,NULL,tskNO_AFFINITY)==pdPASS;
+#else
             bool started=xTaskCreateWithCaps(worker,"pixel_avatar",WORKER_STACK,NULL,2,NULL,WORKER_CAPS)==pdPASS;
+#endif
 #endif
             if(!started) {
                 unsigned delay=atomic_load(&s_start_delay);
