@@ -110,7 +110,9 @@ CONFIG_WAMR_ENABLE_MULTI_MODULE=n
 CONFIG_WAMR_ENABLE_SHARED_MEMORY=n
 CONFIG_LV_FONT_MONTSERRAT_48=y
 CONFIG_LV_USE_LODEPNG=y
-CONFIG_LV_USE_TJPGD=y
+# RGB888 app images, as sdkconfig.muse-apps sets. LVGL's own TJpgDec stays off:
+# apps decode JPEG with their private copy (cmake/rom_tjpgd.cmake refuses it).
+CONFIG_LV_DRAW_SW_SUPPORT_RGB888=y
 CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM=y
 
 # With the dashboard, camera, apps and avatar sync, internal RAM sat near 30 KB
