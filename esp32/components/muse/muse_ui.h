@@ -43,6 +43,9 @@ void muse_ui_app_brightness(int pct);
 bool muse_ui_face_active(void);
 /* From any task: a vertical volume drag owns the current touch (no hold PTT). */
 bool muse_ui_volume_swiping(void);
+/* From any task, without waiting: the next frame shows the vertical volume
+ * indicator for a board's own volume control (a rotary crown). */
+void muse_ui_show_volume_hint(int volume);
 
 /* The face has the v1.0 home's screen hold region:
  * set once the UI is up, then constant. */
@@ -54,6 +57,12 @@ bool muse_ui_has_hold_region(void);
  * the controls that time their own holds (the home's Call button and hold
  * region) ask this. LVGL task. */
 bool muse_ui_touch_swiped(void);
+/* From any task: the touch now down is a swipe, as muse_ui_touch_swiped()
+ * last found it on the LVGL task (at its touch-down and at LVGL's read
+ * period while it's down). A board's own hold on the face starts no talk
+ * then: the swipe is the gesture's, the pairing prompt's back gesture at
+ * its lift included. */
+bool muse_ui_swiping(void);
 
 /* Bench and renderer: shows "face", "status", "settings" or
  * "settings/<page>" ("sound", "display", "talk", "about"...). LVGL task. */
@@ -67,9 +76,13 @@ bool muse_ui_run_in_lvgl(void (*fn)(const char *arg), const char *arg);
 
 /* Slide back to the face (e.g. when a talk starts). */
 void muse_ui_show_face(void);
+/* The passcode keypad came up or went (its own module, LVGL's task): a touch already down then presses nothing on
+ * what's shown now, and one that goes down after does (the frame's own check would come a frame late). */
+void muse_ui_cards_changed(void);
 /* Settings sub-pages turn off the tile swipe so they can use horizontal gestures. */
 void muse_ui_set_swipe_enabled(bool enabled);
-/* Temporarily applies a brightness while a slider is dragged. */
+/* Temporarily applies a brightness while a slider is dragged; < 0 ends the preview without writing the panel (the
+ * screen's own level returns with its next lit frame, so a dark screen stays dark). */
 void muse_ui_preview_brightness(int pct);
 /* Whether this screen's replies follow the Text size setting: a bigger
  * screen's reading page, or a small one's full-screen reply. */
@@ -124,10 +137,22 @@ const void *muse_ui_face_image(uint32_t *ver);
 /* Watcher camera mode: shows an on-screen shutter hint over the live image. */
 void muse_ui_camera_hint(bool visible);
 
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+/* Notification overlay card (wg1200.notify), callable from any task.
+ * Wakes the screen, shows title + wrapped message + "Tap to dismiss" footer,
+ * and auto-dismisses after duration_s seconds (0 = stay until tapped). */
+bool muse_ui_notify_show(const char *title, const char *message, int duration_s);
+void muse_ui_notify_hide(void);
+#endif
+
 /* Bench testing, from any task: streams the screen over USB serial. */
 void muse_ui_request_snapshot(void);
 /* The update card asks for its confirm press and is on show (muse_local_press_set_shown). Any task. */
 bool muse_ui_update_prompt_shown(void);
+/* A card that asks for a press or a code is up: pairing, an update, or the passcode keypad. Any task. */
+bool muse_ui_card_shown(void);
+/* The Settings > Display > Rotation row the screen runs: the saved one once the board applied it at boot, else 0. */
+int muse_ui_rotation(void);
 #if CONFIG_LV_USE_SNAPSHOT
 /* Bench-only, from any task: select the touch tile without pretending a/s
  * are touch-menu navigation. No effect on non-touch boards. */

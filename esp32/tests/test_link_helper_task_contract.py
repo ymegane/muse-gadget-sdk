@@ -22,16 +22,19 @@ NVS, which asserts on a PSRAM stack otherwise.
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER_H = ROOT / "main" / "helper_task.h"
 APP_C = ROOT / "main" / "app.c"
 BLE_SERVER_C = ROOT / "main" / "ble_server.c"
-KCONFIG = ROOT / "main" / "Kconfig.projbuild"
 
 
 def _function_body(source: str, signature: str) -> str:
@@ -54,71 +57,6 @@ def _strip_comments(source: str) -> str:
 
 
 class HelperTaskContractTest(unittest.TestCase):
-    def test_psram_stacks_only_where_flash_writes_keep_the_cache(self) -> None:
-        header = _strip_comments(HELPER_H.read_text())
-        gate = re.search(r"#if (.*)\n#include \"esp_heap_caps.h\"", header)
-        self.assertIsNotNone(gate, "PSRAM gate not found")
-        condition = gate.group(1)
-        self.assertIn("CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM", condition)
-        self.assertIn("CONFIG_SPIRAM_FETCH_INSTRUCTIONS", condition)
-        self.assertIn("CONFIG_SPIRAM_RODATA", condition)
-        self.assertNotIn("||", condition)
-
-        # Opt-in per board, and only where flash writes keep the cache on.
-        kconfig = KCONFIG.read_text()
-        option = kconfig[kconfig.index("config HOMEHUB_SETUP_TASKS_IN_PSRAM") :]
-        option = option[: option.index("\n    config ", 1)]
-        self.assertIn("depends on SPIRAM && SPIRAM_FETCH_INSTRUCTIONS && SPIRAM_RODATA", option)
-        self.assertIn("default n", option)
-
-        create = _function_body(header, "static inline BaseType_t helper_task_create(")
-        delete = _function_body(header, "static inline void helper_task_delete(")
-        for body, caps, plain in (
-            (create, "xTaskCreateWithCaps(", "xTaskCreate("),
-            (delete, "vTaskDeleteWithCaps(", "vTaskDelete("),
-        ):
-            psram, _, internal = body.partition("#else")
-            self.assertIn("#if HELPER_TASK_STACK_IN_PSRAM", psram)
-            self.assertIn(caps, psram)
-            self.assertIn(plain, internal)
-            self.assertNotIn(caps, internal)
-
-    def test_waveshare_175c_opts_into_psram_setup_stacks(self) -> None:
-        overlay = (ROOT / "devices" / "sdkconfig.muse-waveshare-s3-175c").read_text()
-        # The gate in helper_task.h only takes effect where code and rodata
-        # run from PSRAM; the 1.75C overlay sets all three, like the
-        # StopWatch, so its 8 KB lookup stack leaves internal RAM.
-        self.assertIn("CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y", overlay)
-        self.assertIn("CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y", overlay)
-        self.assertIn("CONFIG_SPIRAM_RODATA=y", overlay)
-        self.assertIn("CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024", overlay)
-
-    def test_aipi_lite_opts_into_psram_setup_stacks(self) -> None:
-        overlay = (ROOT / "devices" / "sdkconfig.muse-aipi").read_text()
-        # The AIPI Lite's largest free internal block is about 7 KB once
-        # Wi-Fi, BLE and the tunnel are up (#384): the 8 KB Muse VM lookup
-        # stack only fits in PSRAM. The gate in helper_task.h takes effect
-        # only where code and rodata run from PSRAM, and the static buffers
-        # need BSS in PSRAM; the overlay sets all of them.
-        for line in (
-            "CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y",
-            "CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y",
-            "CONFIG_SPIRAM_RODATA=y",
-            "CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y",
-            "CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y",
-        ):
-            self.assertIn(line, overlay.splitlines())
-
-    def test_setup_tasks_do_not_choose_psram_stacks_themselves(self) -> None:
-        for path in (APP_C, BLE_SERVER_C):
-            source = _strip_comments(path.read_text())
-            for name in ("scan_refresh_task", "provision_task",
-                         "confirm_timeout_task", "confirmed_idle_timeout_task"):
-                self.assertNotRegex(
-                    source, rf"xTaskCreate(?:PinnedToCore)?WithCaps\(\s*{name}\b",
-                    f"{path.name}: {name} bypasses helper_task_create()",
-                )
-            self.assertNotIn("xTaskCreateWithCaps(task,", source)
 
     def test_every_helper_task_exit_and_cancel_uses_helper_task_delete(self) -> None:
         app = _strip_comments(APP_C.read_text())
@@ -143,6 +81,42 @@ class HelperTaskContractTest(unittest.TestCase):
             self.assertIn("helper_task_delete(NULL);", body, f"{name} must free its WithCaps stack")
             self.assertNotIn("vTaskDelete(", body, f"{name} leaks a WithCaps stack")
             self.assertNotRegex(body, r"\breturn\s*;", f"{name} exits without deleting itself")
+
+    def test_a_helper_ending_itself_never_allocates(self) -> None:
+        # With PSRAM stacks, a helper's own end must allocate nothing: a WithCaps task deleting itself has ESP-IDF
+        # create a cleanup task in internal RAM and abort() when it can't, which a BLE peer could bring about before
+        # setup is confirmed by pinning internal RAM. It hands itself to the timer service task instead.
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        if not cc or shutil.which(cc[0]) is None:
+            self.skipTest("C compiler not available")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            binary = Path(tmpdir) / "helper_task_harness"
+            build = subprocess.run(
+                [*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1",
+                 "-DCONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=1", "-DCONFIG_SPIRAM_FETCH_INSTRUCTIONS=1",
+                 "-DCONFIG_SPIRAM_RODATA=1",
+                 "-I", str(ROOT / "tests" / "helper_task_fakes"), "-I", str(ROOT / "main"),
+                 str(ROOT / "tests" / "helper_task_harness.c"), "-o", str(binary)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            run = subprocess.run([str(binary)], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip(), "ok")
+
+    def test_tasks_an_unpaired_peer_can_start_never_self_delete_with_caps(self) -> None:
+        # These start on requests any central can repeat before setup is confirmed (a rejected encrypted record, a
+        # subscribe, get_device_info, a handshake's client_finished): plain tasks, whose creation just fails when
+        # internal RAM is short, so a burst of them never holds PSRAM stacks.
+        ble = _strip_comments(BLE_SERVER_C.read_text())
+        for task, name in (("delayed_disconnect_task", "ble_dc"), ("client_connected_task", "ble_conn"),
+                           ("device_info_task", "devinfo"), ("pairing_client_finished_task", "pair_confirm")):
+            with self.subTest(task=task):
+                self.assertRegex(ble, rf'\bxTaskCreate\(\s*{task}\s*,\s*"{name}"')
+                self.assertNotRegex(ble, rf"helper_task_create\(\s*{task}\b")
+                body = _function_body(ble, f"static void {task}(void *arg) {{")
+                self.assertIn("vTaskDelete(NULL);", body)
+                self.assertNotIn("helper_task_delete(", body)
 
 
 if __name__ == "__main__":

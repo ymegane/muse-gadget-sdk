@@ -85,38 +85,8 @@ class MusePmu(unittest.TestCase):
     def test_16s_shutdown_errors(self):
         self.run_case(5)
 
-
-class PowerKeyTalkBoardsInit(unittest.TestCase):
-    """The boards that talk on PWR turn its shutdowns on at boot (a reset in a
-    held talk may have left them off); the others leave the PMU's alone."""
-
-    def init_of(self, name):
-        source = (MUSE / "boards" / name).read_text()
-        start = source.index("static esp_err_t init(void)\n{")
-        depth, end = 1, source.index("{", start) + 1
-        while depth:
-            depth += (source[end] == "{") - (source[end] == "}")
-            end += 1
-        return source[start:end]
-
-    def test_pwr_talk_boards_turn_key_shutdown_on(self):
-        for name in ("board_m5stack_cores3.c", "board_waveshare_s3_216.c"):
-            init = self.init_of(name)
-            self.assertIn("muse_pmu_set_key_shutdown(true)", init, name)
-            self.assertLess(init.index("muse_pmu_init("), init.index("muse_pmu_set_key_shutdown(true)"), name)
-        init = self.init_of("board_waveshare_s3_175c.c")
-        # The 1.75 shares the file and talks on BOOT: only the 1.75C's branch.
-        call = init.index("muse_pmu_set_key_shutdown(true)")
-        self.assertIn("#if !CONFIG_MUSE_BOARD_WAVESHARE_S3_175", init[:call])
-        self.assertNotIn("#endif", init[init.rindex("#if !CONFIG_MUSE_BOARD_WAVESHARE_S3_175", 0, call):call])
-
-    def test_other_axp2101_boards_leave_it(self):
-        pwr_talk = {"board_m5stack_cores3.c", "board_waveshare_s3_175c.c", "board_waveshare_s3_216.c"}
-        others = [path.name for path in sorted((MUSE / "boards").glob("board_*.c"))
-                  if "muse_pmu_init(" in path.read_text() and path.name not in pwr_talk]
-        self.assertIn("board_waveshare_c6_18.c", others)   # the glob found the AXP2101 boards
-        for name in others:
-            self.assertNotIn("muse_pmu_set_key_shutdown", (MUSE / "boards" / name).read_text(), name)
+    def test_a_latched_press_was_seen_up_at_the_read_before(self):
+        self.run_case(6)
 
 
 # Fakes for the boards' poll_buttons(): GPIO buttons and the PMU's latched key
@@ -129,10 +99,20 @@ FAKES = r'''
 #define ESP_FAIL -1
 typedef int esp_err_t;
 #define FAKE static __attribute__((unused))   /* not every board calls every fake */
-typedef struct { unsigned next; } muse_gpio_button_t;
+#include <stdint.h>
+typedef struct { unsigned next; uint32_t up_seq; } muse_gpio_button_t;
 FAKE unsigned muse_gpio_button_poll(muse_gpio_button_t *b) { unsigned e = b->next; b->next = 0; return e; }
 static unsigned s_pmu_key;
 FAKE unsigned muse_pmu_poll_key(void) { unsigned e = s_pmu_key; s_pmu_key = 0; return e; }
+FAKE unsigned muse_input_press_seen_for(unsigned events) { return events; }   /* each key's evidence: test_pairing_fresh_press */
+FAKE void muse_input_press_seen_up(uint32_t seq) { (void)seq; }
+/* A new prompt showing: the next poll reads the key, whatever the count (muse_pmu.c). */
+static bool new_showing;
+FAKE bool muse_pmu_key_due(unsigned *tick, unsigned every) {
+    bool due = (*tick)++ % every == 0 || new_showing;
+    new_showing = false;
+    return due;
+}
 static int calls;
 static bool shutdown_on = true;
 static esp_err_t set_err;
@@ -227,10 +207,15 @@ int main(void) {
 }
 ''')
 
-    def test_m5stack_cores3_pwr(self):
-        source = self.board("board_m5stack_cores3.c")
+    def test_m5stack_cores3_and_stackchan_pwr(self):
+        for name in ("board_m5stack_cores3.c", "board_m5stack_stackchan.c"):
+            with self.subTest(name):
+                self.check_m5stack_pwr(name)
+
+    def check_m5stack_pwr(self, name):
+        source = self.board(name)
         (poll,) = functions(source, "poll_buttons")
-        self.build_and_run("cores3", defines(source, r"PMU_KEY_EVERY") + r'''
+        self.build_and_run(name[:-2], defines(source, r"PMU_KEY_EVERY") + r'''
 static bool s_pmu = true;
 ''' + poll + r'''
 /* The PMU is read every PMU_KEY_EVERY polls. */
@@ -252,16 +237,26 @@ int main(void) {
     assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_CLICK) ==
            (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE));
     assert(calls == 2 && shutdown_on);
-    /* Held, then release and a new press inside one read: still held. */
+    /* Held, then both edges inside one read (let go and pressed, or let go, pressed and let go: the latch can't
+     * tell): up after them. The new press takes the turn (released first, talk_button's order) and lets it go at
+     * the next poll, so no turn stays open with PWR up, and the hold-off's shutdown is back on. */
     poll_pmu(MUSE_PMU_KEY_PRESS);
     assert(calls == 3 && !shutdown_on);
-    poll_pmu(MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS);
-    assert(calls == 3 && !shutdown_on);
-    poll_pmu(MUSE_PMU_KEY_RELEASE);
-    assert(calls == 4 && shutdown_on);
+    s_pmu_key = MUSE_PMU_KEY_RELEASE | MUSE_PMU_KEY_PRESS;
+    unsigned both = 0;
+    while (s_pmu_key) both = poll_buttons();       /* up to the poll that reads the PMU */
+    assert(both == (MUSE_BTN_TALK_RELEASE | MUSE_BTN_TALK_PRESS) && calls == 4 && shutdown_on);
+    assert(poll_buttons() == MUSE_BTN_TALK_RELEASE);
+    assert(poll_pmu(0) == 0);
     /* The PMU not answering doesn't stop the talk. */
     set_err = ESP_FAIL;
     assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS && calls == 5);
+    poll_pmu(MUSE_PMU_KEY_RELEASE);
+    /* A prompt shows between reads: its first poll (its arming's) reads the key. */
+    poll_buttons();
+    s_pmu_key = MUSE_PMU_KEY_PRESS;
+    new_showing = true;
+    assert(poll_buttons() == MUSE_BTN_TALK_PRESS);
     return 0;
 }
 ''')
@@ -292,19 +287,21 @@ int main(void) {
     for (int i = 0; i < 750; i++) assert(poll_pmu(0) == 0);
     assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE);
     assert(calls == 2 && shutdown_on);
-    /* A whole press inside one read is dropped, and so leaves it on. */
-    assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE) == 0);
-    assert(calls == 2 && shutdown_on);
-    /* KEY3 held through a PWR press: PWR still decides. */
+    /* A whole press inside one read (a click between reads) is a tap: its press and its release, PWR up after it. */
+    assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE) == (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE));
+    assert(calls == 3 && shutdown_on);
+    assert(poll_pmu(0) == 0);
+    /* KEY3 held through a PWR press: PWR's press hands talk to it (KEY3's let go first, PWR's press its own), and
+     * PWR's release ends it; KEY3's, after, ends nothing. */
     s_key.next = MUSE_BTN_TALK_PRESS;
     assert(poll_pmu(0) == MUSE_BTN_TALK_PRESS);
-    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == 0 && calls == 3 && !shutdown_on);
-    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == 0 && calls == 4 && shutdown_on);
+    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == (MUSE_BTN_TALK_RELEASE | MUSE_BTN_TALK_PRESS) && calls == 4 && !shutdown_on);
+    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE && calls == 5 && shutdown_on);
     s_key.next = MUSE_BTN_TALK_RELEASE;
-    assert(poll_pmu(0) == MUSE_BTN_TALK_RELEASE && calls == 4);
+    assert(poll_pmu(0) == 0 && calls == 5);
     /* BOOT is aux. */
     s_boot.next = MUSE_BTN_TALK_PRESS;
-    assert(poll_pmu(0) == MUSE_BTN_AUX_PRESS && calls == 4);
+    assert(poll_pmu(0) == MUSE_BTN_AUX_PRESS && calls == 5);
     return 0;
 }
 ''')

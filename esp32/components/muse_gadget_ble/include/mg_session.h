@@ -29,7 +29,7 @@
  * Sealed credentials (mgcommands.h, Sealed credentials): a hello with mg_session_hello_flag_sealed needs no
  * encrypted link; the credentials go sealed under keys from K, the matching
  * token proof's nonces (taken once: one sealed session per proof) and the
- * node id, with the shared seal (portable/mg_device_session,
+ * node id, with the shared seal (xplat/mg_device_session,
  * mg_session_seal.c, vendored unchanged), and that session takes only sealed
  * credentials_updates, each with the next counter.
  *
@@ -97,13 +97,16 @@ typedef struct {
      * always this pair's setup's. Not set: the seal reads K through ops.proof_key. */
     uint8_t proof_k[32];
     bool proof_k_set;
+    /* Set with credentials() false: the device holds a credential it couldn't read whole now (a read error, or
+     * one held by a re-setup), so nothing can be checked against it. */
+    bool unreadable;
 } mg_session_creds_t;
 
 typedef struct {
     void *ctx;
     /* One Control notification; false if it couldn't go now. */
     bool (*notify)(void *ctx, const uint8_t *d, size_t n);
-    /* Fills the credential; false if the device holds no token. */
+    /* Fills the credential; false if the device holds no token, or none it can read now (c->unreadable). */
     bool (*credentials)(void *ctx, mg_session_creds_t *c);
     /* Stores a refreshed pair, both in one commit; false if it wasn't saved.
      * Called from mg_session_commit() with cfg.store_later. */
@@ -198,12 +201,12 @@ typedef struct {
     bool nudge;              /* a credit goes even with none owed (mg_session_nudge) */
     int8_t open_request;     /* open_request to send: -1 none, else its value */
     /* A sealed clear (mg_session_clear): its 21 bytes arriving (clr_got of them), then taken and waiting
-     * behind what goes out before it (clr_pending), then its sealed answer going out (clearing, clr_off sent). */
+     * for an update being stored (clr_pending), then its sealed answer going out (clearing, clr_off sent). */
     uint8_t clr[MG_SESSION_CLEAR_SEALED];
     uint8_t clr_got, clr_off;
     bool clr_in, clr_pending, clearing;
     bool clr_erasing;        /* the erase is running elsewhere: its result (mg_session_clear_done()) is the answer */
-    bool clr_due, clr_ok;    /* erased (clr_ok its result): the answer waits for the data message part way out */
+    bool clr_due, clr_ok;    /* erased (clr_ok its result): the answer waits for the message part way out */
     bool upd_taken;          /* a pair handed out by mg_session_take_update(), its answer not yet queued */
 
     /* Sealed: this hello asked for sealed credentials, so every message with
@@ -334,8 +337,9 @@ void mg_session_reask_marks(const mg_session_t *s, uint32_t *hellos, uint32_t *s
  * larger than mg_session_client_max(), the queue has no room for it, or
  * sealing failed. */
 bool mg_session_send(mg_session_t *s, const uint8_t *msg, size_t len);
-/* Bytes mg_session_send() takes now (0 while not open; less the seal's 20
- * on a sealed session, whose queue holds sealed bytes). */
+/* Bytes mg_session_send() takes now (0 while not open or once a sealed clear
+ * is taken; less the seal's 20 on a sealed session, whose queue holds sealed
+ * bytes). */
 size_t mg_session_room(const mg_session_t *s);
 /* The largest message mg_session_send() takes: the client's max_message (0
  * before hello), less the seal's 20 bytes on a sealed session. */
@@ -400,7 +404,7 @@ void mg_session_clear_done(mg_session_t *s, bool erased);
 size_t mg_session_creds_json(const mg_session_creds_t *c, char *out, size_t cap);
 /* A credentials_update: a flat JSON object with non-empty string
  * access_token and refresh_token. False if it's anything else (or a token
- * doesn't fit, or access_expires_at comes twice). *expires (may be NULL):
+ * doesn't fit, or a token or access_expires_at comes twice). *expires (may be NULL):
  * its access_expires_at, as portable layer 2 reads it: an unsigned decimal
  * integer that fits 64 bits, else (absent, any other form) 0, none. */
 bool mg_session_parse_update(const char *json, size_t len, char *access, char *refresh, size_t cap,

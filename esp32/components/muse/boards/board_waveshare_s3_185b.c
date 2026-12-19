@@ -49,9 +49,10 @@
 #include "muse_audio.h"
 #include "muse_board.h"
 #include "muse_lcd_bands.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_mem.h"
 #include "waveshare_s3_185b_init.h"
-#include "waveshare_s3_185b_power.h"
+#include "bq27220_power.h"
 
 static const char *TAG = "board";
 
@@ -256,7 +257,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (esp_lcd_touch_new_i2c_cst816s(tp_io, &tp_cfg, &s_tp) != ESP_OK) {
         return NULL;
     }
-    const esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    touch_cfg.callbacks.custom_touch_read = muse_lcd_touch_read;   /* a failed read is no lift */
     *touch = esp_lv_adapter_register_touch(&touch_cfg);
     if (!*touch || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
@@ -372,7 +374,7 @@ static esp_err_t read_power(muse_power_t *out)
         err = i2c_master_bus_add_device(s_i2c, &cfg, &s_gauge);
     }
     if (err == ESP_OK) {
-        err = waveshare_185b_read_power(s_gauge, out->usb, out);
+        err = muse_bq27220_read_power(s_gauge, out->usb, out);
     }
     static esp_err_t last_err;
     static bool logged;

@@ -38,11 +38,17 @@ bool muse_settings_ui_in_subpage(void);
 void muse_settings_ui_go_home(void);
 /* Opens a page by name ("sound", "display", "talk", "about"...): bench and renderer. */
 void muse_settings_ui_open(const char *name);
-/* About's "Last reset" and Developer's Restart; weak defaults (the
- * chip's reset reason, esp_restart) that the firmware's restart record may
- * replace. */
+/* About's "Last reset" and Developer's Restart: the chip's reset reason and a
+ * planned restart, or, with CONFIG_MUSE_SETTINGS_RESTART_HOOKS, the firmware's
+ * own (it defines both, in any of its files; no defaults then). */
+#ifdef __cplusplus
+extern "C" {   /* (a firmware's own, in C++, links by these names) */
+#endif
 const char *muse_settings_ui_last_reset(void);
 void muse_settings_ui_restart(void);
+#ifdef __cplusplus
+}
+#endif
 /* The page on show, for the bench: "home", "wifi", "sleep" and so on. */
 const char *muse_settings_ui_page_name(void);
 /* Bench: where a named control is (muse_touch.h; LVGL task): the Sound
@@ -53,6 +59,11 @@ bool muse_settings_ui_bench_point(const char *what, muse_touch_gesture_t *g);
 /* The named control on the page on show, scrolled into view; NULL if it
  * isn't there (the simulator's press=). */
 lv_obj_t *muse_settings_ui_find(const char *what);
+
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+void muse_settings_ui_open_wg1200_page(const char *name);
+void muse_settings_ui_trigger_wg1200_weather_card(void);
+#endif
 
 #if LV_USE_SNAPSHOT
 /* Bench screenshots (the console's ui.settings=NAME): opens a settings page

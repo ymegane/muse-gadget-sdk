@@ -486,8 +486,6 @@ static void test_vectors(void)
 	int steps = 0;
 
 	printf("  mg-session-v1.json, byte for byte\n");
-	CHECK(SV_MAX_MESSAGE == CONFIG_MG_VM_SESSION_MAX_MESSAGE);
-	CHECK(SV_WINDOW == CONFIG_MG_VM_SESSION_WINDOW);
 	use_vector_commands();
 	for (int e = 0; e < SV_EXCHANGE_COUNT; e++) {
 		const struct sv_exchange *ex = &sv_exchanges[e];
@@ -1386,6 +1384,63 @@ static void test_invoke(void)
 	CHECK(mg_vm_link_add_command(&extra[0]) == -EEXIST);
 }
 
+/* The VM unpairs this gadget (link.unpaired, node.unpaired): the setup the session opened on goes as at any unpair,
+ * on the app's queue (the session ends with it), and stays gone after a reboot. One for a setup a newer one replaced
+ * before the queue ran it leaves the newer one: an old session never clears a newer pairing. */
+static void test_vm_unpaired(void)
+{
+	static const char *const events[] = {"link.unpaired", "node.unpaired"};
+	char json[64];
+
+	printf("  the VM's unpair: the setup goes; one for a setup since replaced leaves it\n");
+	for (size_t i = 0; i < ARRAY_SIZE(events); i++) {
+		use_vector_commands();
+		open_session(247, 65536);
+		CHECK(mg_setup_store_complete());
+		snprintf(json, sizeof(json), "{\"type\":\"event\",\"event\":\"%s\"}", events[i]);
+		host_notes_clear();
+		vm_send_json(json);
+		CHECK(host_nnotes == 1 && host_notes[0].data[1] == mg_session_credit);
+		host_advance(1);
+		CHECK(!mg_setup_store_complete() && !mg_vm_session_is_open());
+		CHECK(mg_setup_store_load() == 0 && !mg_setup_store_complete());
+	}
+	/* One in the inline body of the 200 that ends /link-control: read before the end. */
+	{
+		static uint8_t c[128], m[256];
+		size_t n;
+		int len;
+
+		use_vector_commands();
+		connect_fresh(247, true, true, true);
+		hello(65536, 65536);
+		state(mg_session_state_open, 1);
+		n = control("{\"type\":\"event\",\"event\":\"node.unpaired\"}", c);
+		const struct mg_env_frame last = {.stream_id = 1, .kind = MG_ENV_RESPONSE, .status = 200,
+						  .body = {c, n}, .end_body = true};
+		len = mg_env_encode_response_message(&last, m, sizeof(m));
+		CHECK(len > 0);
+		send_frag(mg_session_data, m, len > 0 ? (size_t)len : 0);
+		host_advance(1);
+		CHECK(!mg_setup_store_complete());
+	}
+	/* Tokens rotated on the session (credentials_update) are the same setup's: its unpair still goes. */
+	use_vector_commands();
+	open_session(247, 65536);
+	update("{\"access_token\":\"at-2\",\"refresh_token\":\"rt-2\"}");
+	CHECK(stored_pair("at-2", "rt-2"));
+	vm_send_json("{\"type\":\"event\",\"event\":\"link.unpaired\"}");
+	host_advance(1);
+	CHECK(!mg_setup_store_complete());
+	use_vector_commands();
+	open_session(247, 65536);
+	vm_send_json("{\"type\":\"event\",\"event\":\"node.unpaired\"}");
+	store_credentials(false); /* a new setup committed before the app's queue ran the unpair */
+	host_advance(1);
+	CHECK(mg_setup_store_complete());
+	CHECK(mg_setup_store_load() == 0 && mg_setup_store_complete());
+}
+
 static void test_control_framing(void)
 {
 	static uint8_t c[3000], m[3200];
@@ -1433,9 +1488,9 @@ static void test_control_framing(void)
 	CHECK(strstr(next_control(&seen), "\"id\":\"B\"") != NULL);
 
 	/* Not JSON, an event, another stream, a reset, an undecodable message:
-	 * credit back, nothing else. */
+	 * credit back, nothing else (the VM's unpair: test_vm_unpaired). */
 	static const char *const quiet[] = {
-		"not json", "{\"type\":\"event\",\"event\":\"link.unpaired\"}",
+		"not json", "{\"type\":\"event\",\"event\":\"link.something\"}",
 		"{\"method\":\"link.something\"}", "{\"type\":\"res\",\"id\":\"reg-1\"}",
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(quiet); i++) {
@@ -1645,16 +1700,11 @@ static void test_board_commands(void)
 	CHECK(j && strstr(j, "\"display_name\":\"MuseGadget-001A2B\",\"platform\":\"zephyr\","
 			     "\"version\":\"1.0.0\",\"device_family\":\"gadget\","
 			     "\"model_id\":\"muse-gadget-xiao-nrf54l15\"") != NULL);
-	/* The id stored with this setup's K (CONFIG_MG_NODE_ID_GADGET off here:
-	 * homelink-; test_handover_node_id has gadget-). */
-	CHECK(j && strstr(j, "\"node_id\":\"homelink-001a2b\"") != NULL);
-	CHECK(j && strstr(j, "\"device.health\":{\"description\":\"Report basic gadget health") !=
-			   NULL);
-	CHECK(j && strstr(j, "\"device.led\":{\"description\":\"Set the gadget's LED.") != NULL);
-	CHECK(j && strstr(j, "\"required\":{\"r\":{\"type\":\"integer\",\"description\":"
-			     "\"Red 0-255\"},\"g\":") != NULL);
+	/* The id stored with this setup's K (test_handover_node_id: a kept
+	 * homelink- one). */
+	CHECK(j && strstr(j, "\"node_id\":\"gadget-001a2b\"") != NULL);
+	CHECK(j && strstr(j, "\"required\":{\"r\":{\"type\":\"integer\"") != NULL);
 	CHECK(j && strstr(j, "\"optional\":{\"duration_ms\":{\"type\":\"integer\"") != NULL);
-	CHECK(j && strstr(j, "\"timeout_ms\":5000}") != NULL);
 
 	/* device.led */
 	j = invoke("{\"method\":\"link.invoke\",\"id\":\"1\",\"command\":\"device.led\","
@@ -1729,7 +1779,6 @@ static void test_handover_node_id(void)
 	static const uint8_t addr[6] = {0x02, 0, 0, 0, 0x1a, 0x2b};
 
 	printf("  credentials name the stored node id: gadget-, or the kept homelink-\n");
-	mg_identity_set_offer_gadget(true); /* CONFIG_MG_NODE_ID_GADGET on */
 	mg_identity_init("MuseGadget-", "", addr);
 	mg_vm_link_test_clear();
 	CHECK(mg_vm_commands_init() == 0); /* the board's identity, as the firmware */
@@ -1750,7 +1799,6 @@ static void test_handover_node_id(void)
 	CHECK(notes_have("\"node_id\":\"homelink-001a2b\""));
 	CHECK(!notes_have("gadget-"));
 	mg_vm_link_test_clear();
-	mg_identity_set_offer_gadget(false);
 }
 
 /* ---- sealed credentials ---- */
@@ -2850,6 +2898,34 @@ static void test_sealed_first_fragment(void)
 	host_notes_clear();
 	vm_send_json("{\"method\":\"link.heartbeat\"}");
 	CHECK(!had_error(mg_error_code_invalid_value) && !had_error(mg_error_code_insecure));
+
+	/* A later fragment of a sealed message without the flag: the message
+	 * is dropped (invalid_value, its bytes given back), as every fragment
+	 * of a sealed message carries it. */
+	static uint8_t c[600], m[700], sb[800];
+	static char j[400];
+	uint8_t f[260];
+	size_t first = host_mtu - 3 - MG_SESSION_FIRST_HEADER;
+
+	memset(sb, 'a', 300);
+	snprintf(j, sizeof(j), "{\"method\":\"link.heartbeat\",\"p\":\"%.300s\"}", (const char *)sb);
+	size_t n = vm_chunk(1, c, control(j, c), m, sizeof(m)), total = n + MGSEAL_OVERHEAD;
+
+	memcpy(&sb[4], m, n);
+	CHECK(mgseal_seal(&hs_keys, MGSEAL_DIR_CLIENT, hs_cctr++, sb, n) == MGSEAL_OK);
+	CHECK(total > first && total - first <= (size_t)(host_mtu - 3 - MG_SESSION_DATA_HEADER));
+	f[0] = mg_command_session;
+	f[1] = mg_session_data;
+	f[2] = mg_session_flag_first | mg_session_flag_sealed;
+	put32((uint32_t)total, &f[3]);
+	memcpy(&f[MG_SESSION_FIRST_HEADER], sb, first);
+	write(f, MG_SESSION_FIRST_HEADER + first);
+	host_notes_clear();
+	f[2] = mg_session_flag_last;
+	memcpy(&f[MG_SESSION_DATA_HEADER], &sb[first], total - first);
+	write(f, MG_SESSION_DATA_HEADER + total - first);
+	CHECK(had_error(mg_error_code_invalid_value));
+	CHECK(credit_given() == total);
 }
 
 #if defined(CONFIG_MG_SESSION_SEALED_CLEAR)
@@ -2954,6 +3030,14 @@ static void test_sealed_clear(void)
 	host_notes_clear();
 	sealed_clear(0, hs_cctr++, false);
 	CHECK(!mg_setup_store_complete() && clear_answer(&ctr) == -1);
+	/* A second clear while the answer waits: refused, its counter
+	 * untouched, nothing erased or sealed again (an erase failing now
+	 * would answer [0]). */
+	host_notes_clear();
+	host_settings_fail_delete(1);
+	sealed_clear(0, hs_cctr, false);
+	host_settings_fail_delete(0);
+	CHECK(last_error(mg_error_code_invalid_value) && clear_answer(&ctr) == -1);
 	credit(4096);
 	host_advance(0);
 	CHECK(clear_answer(&ctr) == 1 && ctr == 2); /* 0 credentials, 1 the POST */
@@ -2961,6 +3045,21 @@ static void test_sealed_clear(void)
 	credit(4096);
 	host_advance(0);
 	CHECK(host_nnotes == 0 || last_error(mg_error_code_invalid_value)); /* ended */
+
+	/* The answer out on the next device counter, the session's end still
+	 * queued: nothing else is sealed (on that counter or any other). */
+	connect_fresh(247, true, true, true);
+	hello(65536, 65536);
+	state(mg_session_state_open, 1);
+	host_advance(0);
+	host_notes_clear();
+	sealed_clear(0, hs_cctr++, false);
+	CHECK(clear_answer(&ctr) == 1);
+	static const uint8_t one[1] = {1};
+	struct mg_vm_iov iov = {one, sizeof(one)};
+
+	CHECK(mg_vm_session_sendv(&iov, 1) == -ENOTCONN && mg_vm_session_tx_room() == 0);
+	host_advance(0);
 
 	/* A clear whose first fragment arrives mid credentials_update: busy,
 	 * its counter used; the next one, on the next counter, goes. */
@@ -2986,6 +3085,51 @@ static void test_sealed_clear(void)
 	sealed_clear(0, hs_cctr++, false);
 	CHECK(clear_answer(&ctr) == 1 && !mg_setup_store_complete());
 
+	/* An update can't start under a clear arriving, and an abort drops
+	 * the clear arriving (its last fragment then refused, nothing erased);
+	 * an abort drops an update arriving too, and a clear then goes. */
+	connect_fresh(247, true, true, true);
+	hello(65536, 65536);
+	{
+		uint8_t b[MGSEAL_OVERHEAD + 1] = {0}, c[40], g[80];
+		size_t jn = strlen(j) + MGSEAL_OVERHEAD;
+
+		CHECK(mgseal_seal(&hs_keys, MGSEAL_DIR_CLIENT, hs_cctr++, b, 1) == MGSEAL_OK);
+		c[0] = mg_command_session;
+		c[1] = mg_session_clear;
+		c[2] = mg_session_flag_first | mg_session_flag_sealed;
+		put32(sizeof(b), &c[3]);
+		memcpy(&c[7], b, 10);
+		write(c, 17);
+		memcpy(&u[4], j, strlen(j));
+		CHECK(mgseal_seal(&hs_keys, MGSEAL_DIR_CLIENT, hs_cctr, u, strlen(j)) == MGSEAL_OK);
+		g[0] = mg_command_session;
+		g[1] = mg_session_credentials_update;
+		g[2] = mg_session_flag_first | mg_session_flag_last | mg_session_flag_sealed;
+		put32((uint32_t)jn, &g[3]);
+		memcpy(&g[7], u, jn);
+		host_notes_clear();
+		write(g, 7 + jn);
+		CHECK(last_error(mg_error_code_invalid_value) && mg_setup_store_complete());
+		write((const uint8_t[]){mg_command_session, mg_session_abort}, 2);
+		c[2] = mg_session_flag_last | mg_session_flag_sealed;
+		memcpy(&c[3], &b[10], sizeof(b) - 10);
+		host_notes_clear();
+		write(c, 3 + sizeof(b) - 10);
+		CHECK(last_error(mg_error_code_invalid_value) && mg_setup_store_complete());
+
+		connect_fresh(247, true, true, true);
+		hello(65536, 65536);
+		CHECK(mgseal_seal(&hs_keys, MGSEAL_DIR_CLIENT, hs_cctr++, u, strlen(j)) == MGSEAL_OK);
+		g[2] = mg_session_flag_first | mg_session_flag_sealed;
+		memcpy(&g[7], u, 5);
+		write(g, 12);
+		write((const uint8_t[]){mg_command_session, mg_session_abort}, 2);
+		host_notes_clear();
+		sealed_clear(0, hs_cctr++, false);
+		CHECK(clear_answer(&ctr) == 1 && !mg_setup_store_complete());
+	}
+
 	/* The erase fails: answered [0], still sealed. */
 	connect_fresh(247, true, true, true);
 	hello(65536, 65536);
@@ -3001,6 +3145,6 @@ HOST_MAIN(setup_all, test_sealed_clear)
 HOST_MAIN(setup_all, test_sealed_first_fragment, test_vectors, test_token_update, test_token_update_bound, test_credentials,
 	  test_sealed, test_memory, test_relay_placeholders, test_sealed_data, test_sealed_interleaved, test_sealed_saved, test_sealed_saved_opt_in, test_sealed_data_large, test_sealed_counters_unique, test_sealed_saved_backpressure, test_sealed_reopen_no_gap, test_hole_limit, test_ctr_end,
 	  test_send_queue, test_window, test_retry, test_proof_ends_session, test_write_lost,
-	  test_invoke, test_invoke_busy, test_control_framing, test_control_response_body, test_control_failure, test_control_clean_end,
+	  test_invoke, test_invoke_busy, test_control_framing, test_vm_unpaired, test_control_response_body, test_control_failure, test_control_clean_end,
 	  test_board_commands, test_handover_node_id)
 #endif

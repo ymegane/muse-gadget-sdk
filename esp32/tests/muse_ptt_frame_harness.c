@@ -44,13 +44,16 @@ static void update_tileview_swipe(void) {}
 #endif
 static bool update_sleep(void) { return false; }
 static atomic_bool s_ask_shown;   /* the update card on show (muse_ui.c): cleared where a frame covers it */
+static void ask_hidden(void) { atomic_store(&s_ask_shown, false); }
 static void passcode_rules_tick(void) {}     /* test_muse_passcode */
 static void passcode_screens_tick(void) {}
 static void muse_home_bench_tick(void) {}   /* the "Bench" mark */
 static bool image_held_off(void) { return false; }
 static void update_chrome(float now) { (void)now; }
 static void update_card_wake(void) {}   /* test_muse_ptt_ui */
+static void sync_card(void) {}   /* the cards and the keypad: test_pairing_fresh_press, confirm_disc */
 static void volume_watch(void) {}   /* The outside volume overlay */
+static void volume_hint_sync(void) {}
 static bool muse_menu_tick(float now) { (void)now; return false; }
 static int lv_obj_get_scroll_x(void *obj) { (void)obj; return 0; }
 static int lv_obj_get_x(void *obj) { (void)obj; return 0; }   /* the home tile's place in the tileview */

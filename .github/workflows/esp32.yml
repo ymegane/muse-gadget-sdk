@@ -15,6 +15,7 @@
 name: ESP32 firmware
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -65,7 +66,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Free-Ink/freeink-sdk
-          ref: 2c047df7792cedece1191503793f18f5d8f1c695
+          ref: fe8d01fd4ceaa18fa60f9eed5d2577f25d7103d8
           path: freeink-host-source
           persist-credentials: false
 
@@ -94,8 +95,8 @@ jobs:
             . "$IDF_PATH/export.sh" > /dev/null
             # Fetch cJSON from managed_components/ for discovery and pairing.
             idf.py -B build-host-tests -DSDKCONFIG=build-host-tests/sdkconfig reconfigure
-            # The mirror tests decode its messages with numpy (tools/muse/requirements-mirror.txt).
-            python -m pip install -q "numpy>=1.26"
+            # Mirror messages use numpy; pixel-avatar tests use the shared Pillow compiler.
+            python -m pip install -q "numpy>=1.26" -r ../avatar_pixel/requirements.txt
             # Registry components for the wake word runner tests (ExecuTorch,
             # esp-nn, the microfrontend). No apostrophes in this command: the
             # action wraps it in single quotes.
@@ -315,6 +316,15 @@ jobs:
           - board: muse-aipi-voice-note-toggle
             target: esp32s3
             overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-aipi;devices/sdkconfig.muse-voice-note-toggle"
+          - board: muse-seeed-xiao-amoled-175
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-amoled-175"
+          - board: muse-seeed-xiao-amoled-205
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-amoled-205"
+          - board: muse-seeed-xiao-amoled-216
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-xiao-amoled-216"
           - board: muse-aipi
             target: esp32s3
             overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-aipi"
@@ -443,6 +453,68 @@ jobs:
           - board: muse-dfrobot-unihiker-k10
             target: esp32s3
             overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-dfrobot-unihiker-k10"
+          - board: olighker-esp32-aio-01-epd420-4c-muse
+            target: esp32
+            overlays: ";devices/sdkconfig.olighker-esp32-aio-01-epd420-4c-muse"
+          # Opt-in data-only pixels, white matting and shared software H.264.
+          # Keep these profiles off the web flasher and append to preserve group caches.
+          - board: muse-waveshare-p4-lcd35-avatars
+            target: esp32p4
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd35;devices/sdkconfig.muse-avatar-rendering"
+          - board: muse-waveshare-s3-175c-avatars
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-175c;devices/sdkconfig.muse-avatar-rendering"
+          - board: muse-waveshare-s3-206-avatars
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-206;devices/sdkconfig.muse-avatar-rendering"
+          - board: muse-wxm-wg1200
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-wxm-wg1200"
+          - board: muse-opengnd-sku01
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-opengnd-sku01"
+          - board: muse-m5stack-stackchan
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stackchan"
+          - board: muse-seeed-wio-tracker-l2
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-wio-tracker-l2"
+          - board: muse-esp-vocat-1-2
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-esp-vocat-1-2"
+          - board: muse-esp-vocat-1-2-apps
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-esp-vocat-1-2;devices/sdkconfig.muse-apps"
+          - board: muse-waveshare-s3-rlcd42
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-rlcd42"
+          - board: muse-lilygo-t-embed-cc1101
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-lilygo-t-embed-cc1101"
+          - board: muse-m5stack-cardputer-v11
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-cardputer-v11"
+          # The opt-in CJK caption font (sdkconfig.muse-cjk and -cjk-noto): Unifont
+          # on an LVGL board, Noto on an LVGL board, and the e-paper UI, which
+          # keeps Unifont under the Noto overlay.
+          - board: muse-atk-dnesp32s3-box-cjk
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-atk-dnesp32s3-box;devices/sdkconfig.muse-cjk"
+          - board: reterminal-sticky-cjk
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.reterminal-sticky;devices/sdkconfig.muse-cjk-noto"
+          - board: muse-seeed-wio-tracker-l2-cjk-noto
+            target: esp32s3
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-seeed-wio-tracker-l2;devices/sdkconfig.muse-cjk-noto"
+          - board: reterminal-e1002-daily
+            target: esp32s3
+            overlays: ";devices/sdkconfig.reterminal-e1002;devices/sdkconfig.reterminal-e1002-daily"
+          - board: satellite1
+            target: esp32s3
+            overlays: ";devices/sdkconfig.satellite1"
+          - board: muse-waveshare-p4-lcd43
+            target: esp32p4
+            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd43"
           BOARDS
           echo "matrix=$(cat /tmp/matrix.json)" >> "$GITHUB_OUTPUT"
           targets=$(jq -r '[.include[].boards[].target] | unique | join(",")' /tmp/matrix.json)
@@ -475,10 +547,10 @@ jobs:
       # ESP-IDF's -fmacro-prefix-map would no longer apply to __FILE__. The
       # runner's paths are fixed, so the cache hits anyway.
       CCACHE_DIR: /home/runner/.ccache
-      # Each push to main saves 26 of these (about 150 MB each) and one
+      # Each run on main saves 26 of these (about 150 MB each) and one
       # ESP-IDF install (about 2 GB). Over the repository's cache limit GitHub
       # evicts the least recently used entries first; every build job restores
-      # the ESP-IDF install, so older pushes' ccache entries go before it.
+      # the ESP-IDF install, so older runs' ccache entries go before it.
       CCACHE_MAXSIZE: 250M
       BUILD_TIMEOUT_S: "900"
     steps:
@@ -516,10 +588,10 @@ jobs:
           TARGETS: ${{ needs.plan.outputs.targets }}
         run: ../.github/esp32/setup_idf.sh "$IDF_VERSION" "$IDF_COMMIT" "$TARGETS"
 
-      # Only pushes to main save the install, as with ccache below, and only
-      # one group's job (they all install the same).
+      # Only runs on main (a push or a dispatch) save the install, as with
+      # ccache below, and only one group's job (they all install the same).
       - name: Save ESP-IDF
-        if: github.event_name == 'push' && matrix.group == 'g01' && steps.idf.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.group == 'g01' && steps.idf.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -527,11 +599,12 @@ jobs:
             /home/runner/.espressif
           key: ${{ steps.keys.outputs.idf }}
 
-      # Pull requests start from main's objects. A push to main builds from
-      # scratch, so the firmware main publishes never reuses an earlier build's
-      # objects; it saves them for the pull requests after it.
+      # Pull requests start from main's objects. A run on main (a push or a
+      # dispatch) builds from scratch, so the firmware main publishes never
+      # reuses an earlier build's objects; it saves them for the pull requests
+      # after it.
       - name: Restore ccache
-        if: github.event_name != 'push'
+        if: github.ref != 'refs/heads/main'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.ccache
@@ -548,7 +621,7 @@ jobs:
           ../.github/esp32/build_group.sh
 
       - name: Save ccache
-        if: always() && github.event_name == 'push'
+        if: always() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.ccache
@@ -564,7 +637,7 @@ jobs:
 
   # The web flasher: a page on GitHub Pages that flashes the boards in
   # web-flasher/boards.json from Chrome or Edge over Web Serial (ESP Web Tools).
-  # PRs assemble it to check it; pushes to main deploy it.
+  # PRs assemble it to check it; runs on main (a push or a dispatch) of the public repository deploy it.
   web-flasher:
     name: Assemble web flasher
     needs: build
@@ -591,6 +664,10 @@ jobs:
             }
           done
           cp web-flasher/index.html web-flasher/*.js web-flasher/boards.json site/
+          mkdir site/vendor
+          cp -R web-flasher/vendor/esp-web-tools site/vendor/
+          # This deploy's module URLs, so a browser's cached module from the last one can't mix in.
+          python3 web-flasher/stamp_modules.py site "$GITHUB_SHA"
           echo "{\"commit\": \"$GITHUB_SHA\"}" > site/build.json
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -600,7 +677,11 @@ jobs:
   deploy-web-flasher:
     name: Deploy web flasher
     needs: web-flasher
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Only the public repository publishes the flasher: a fork or a private copy of it never deploys its firmware
+    # to Pages (a private repository's site can still be public).
+    if: >-
+      github.repository == 'meta/muse-gadget-sdk' && !github.event.repository.private &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

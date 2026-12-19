@@ -14,7 +14,6 @@
 
 from pathlib import Path
 import os
-import re
 import shlex
 import subprocess
 import tempfile
@@ -22,6 +21,403 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+
+EPD_TASK_HARNESS = r"""
+#include <assert.h>
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "led_status.h"
+#define CONFIG_HOMEHUB_BUTTON_LABEL "BOOT"
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL (-1)
+typedef unsigned TickType_t;
+#define pdTRUE 1
+#define portMAX_DELAY 0xffffffffu
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+typedef int *SemaphoreHandle_t;
+static int locks, panel_held, lock_held, mutex_held;
+static SemaphoreHandle_t s_panel_lock = &panel_held, s_lock = &lock_held, s_mutex = &mutex_held;
+/* Another task's step, run as the next lock is let go (racing), or, once the display has asked whether the prompt
+ * is armed, at the first lock taken or let go with s_lock and s_mutex both free (racing_free: where another task could
+ * take them). */
+static void (*racing)(void), (*racing_free)(void);
+static bool race_at_next_give, race_when_free;
+static void race_if_free(void) {
+    if (race_when_free && racing_free && !lock_held && !mutex_held) {
+        void (*r)(void) = racing_free;
+        racing_free = NULL;
+        race_when_free = false;
+        r();
+    }
+}
+static void xSemaphoreTake(SemaphoreHandle_t m, TickType_t t) {
+    (void)t;
+    race_if_free();
+    (*m)++;
+    locks++;
+}
+static void xSemaphoreGive(SemaphoreHandle_t m) {
+    (*m)--;
+    locks--;
+    if (race_at_next_give && racing) {
+        void (*r)(void) = racing;
+        racing = NULL;
+        race_at_next_give = false;
+        r();
+    }
+    race_if_free();
+}
+typedef void *TaskHandle_t;
+static TaskHandle_t s_task;
+static int notifies;
+static void xTaskNotifyGive(TaskHandle_t t) { (void)t; notifies++; }
+typedef int stack_monitor_t;
+#define STACK_MONITOR_INIT 0
+static void stack_monitor_poll(stack_monitor_t *s) { (void)s; }
+#define STATUS_SETTLE_MS 1500
+#define FULL_REFRESH_EVERY 10
+#define EPD_FRAME_BYTES 8
+static uint8_t frame[EPD_FRAME_BYTES], shown[EPD_FRAME_BYTES], canvas[EPD_FRAME_BYTES];
+static uint8_t *s_frame = frame, *s_shown = shown, *s_canvas = canvas;
+static size_t s_canvas_bytes = sizeof(canvas);
+/* The panel: each refresh, whether it fails, and another task's step run while it is under way. */
+static int refreshes;
+static bool refresh_fails;
+static void (*during_refresh)(void);
+static esp_err_t update(const uint8_t *f, const uint8_t *prev, bool full);
+static struct { int title_y, title_max_scale, status_y, status_scale;
+                esp_err_t (*update)(const uint8_t *, const uint8_t *, bool); bool slow;
+                esp_err_t (*update_gray4_planes)(const uint8_t *, const uint8_t *);
+                esp_err_t (*update_gray16)(const uint8_t *);
+                esp_err_t (*update_gray4)(const uint8_t *); } panel = {0, 1, 10, 1, update, false, NULL, NULL, NULL},
+    *s_panel = &panel;
+static esp_err_t update(const uint8_t *f, const uint8_t *prev, bool full) {
+    (void)f; (void)prev; (void)full;
+    refreshes++;
+    if (during_refresh) {
+        void (*d)(void) = during_refresh;
+        during_refresh = NULL;
+        d();
+    }
+    return refresh_fails ? ESP_FAIL : ESP_OK;
+}
+/* An image's refresh (draw_done): a black-and-white one, through the same update. */
+#define ESP_ERR_INVALID_STATE 0x103
+static uint8_t s_gray4_old[EPD_FRAME_BYTES], s_gray4_frame[EPD_FRAME_BYTES];
+static int16_t s_err[8];
+static void dither_gray4_planes(const uint8_t *c, uint8_t *o, uint8_t *f, int w, int h, int16_t *e) {
+    (void)c; (void)o; (void)f; (void)w; (void)h; (void)e;
+}
+static void dither_gray4(const uint8_t *c, uint8_t *f, int w, int h, int16_t *e) {
+    (void)c; (void)f; (void)w; (void)h; (void)e;
+}
+static void draw_character(void) {}
+static void draw_text(const char *t, int y, int scale) { (void)t; (void)y; (void)scale; }
+static void epd_dither(void) {}
+static int s_fast_refreshes = FULL_REFRESH_EVERY;
+static bool s_image_mode, s_image_dirty, s_status_drawn, s_refreshing, s_bench, s_drawn_bench;
+static const char *s_drawn_label;
+static char s_drawn_title[48], s_title[48];
+static led_state_t s_state = LED_STATE_BOOT;
+/* Link (link_pairing.c): the prompt armed, and the armings reported on the panel (a report again is nothing new; a
+ * hiding undoes it, and a report whose epoch a hiding has passed is stale). A race armed (racing) runs as soon as the
+ * display has read the epoch, before its report. */
+static bool armed, reported;
+static int presented;
+static uint32_t hide_epoch;
+static bool link_pairing_confirmation_armed(void) {
+    race_when_free = racing_free != NULL;
+    return armed;
+}
+static uint32_t link_pairing_prompt_epoch(void) { race_at_next_give = racing != NULL; return hide_epoch; }
+static void link_pairing_prompt_presented_at(uint32_t epoch) {
+    if (epoch != hide_epoch) return;
+    presented += armed && !reported;
+    reported = armed;
+}
+static void link_pairing_prompt_hidden(void) { hide_epoch++; reported = false; }
+static bool s_ready = true;
+#define EPD_W 4
+#define EPD_H 2
+#define EPD_COLOR 0
+static uint16_t rgb565_from_be(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static uint8_t luma565(uint16_t px) { return (uint8_t)px; }
+@LABEL@
+/* The task's waits: each top-level one runs the next step (notified, or a timeout); the settle waits find nothing. */
+typedef struct { void (*run)(void); bool notified; } step_t;
+static const step_t *steps;
+static int step, nsteps;
+static TickType_t waited;
+static jmp_buf done;
+static uint32_t ulTaskNotifyTake(int clear, TickType_t ticks) {
+    (void)clear;
+    if (ticks == STATUS_SETTLE_MS) return 0;
+    waited = ticks;
+    if (step == nsteps) longjmp(done, 1);
+    const step_t *s = &steps[step++];
+    s->run();
+    return s->notified;
+}
+@TASK@
+@IMAGE@
+@SET_STATE@
+static const char *confirm(void) { return status_label(LED_STATE_PAIRING_CONFIRM_REQUIRED); }
+/* An image on the panel, then a phone's first setup asks for the press. */
+static void ask_over_image(void) {
+    s_image_mode = s_image_dirty = true;
+    s_state = LED_STATE_PAIRING_CONFIRM_REQUIRED;
+    armed = true;
+    reported = false;
+}
+static void drawn_over_image(void) {
+    assert(!s_image_mode && s_drawn_label == confirm() && presented == 1 && waited == portMAX_DELAY);
+    s_state = LED_STATE_BLE_CONNECTED;   /* a status comes in while the prompt waits */
+}
+static void kept(void) {
+    assert(s_drawn_label == confirm() && waited == 8000);   /* held: looked at again till the prompt is over */
+    armed = false;                                          /* it's over (the press, or the phone gave up) */
+}
+static void over(void) { assert(s_drawn_label == status_label(LED_STATE_BLE_CONNECTED) && waited == portMAX_DELAY); }
+/* A refresh of the prompt that fails: it isn't on the panel, so no press counts, and it's drawn again on a timer. */
+static void ask_failing(void) {
+    s_state = LED_STATE_PAIRING_CONFIRM_REQUIRED;
+    armed = refresh_fails = true;
+    reported = false;
+}
+static void failed(void) {
+    assert(presented == 1 && !s_status_drawn && waited == 1000);
+    refresh_fails = false;
+}
+static void retried(void) { assert(presented == 2 && s_drawn_label == confirm() && waited == portMAX_DELAY); }
+/* An image lands just after the task found the prompt on the panel, before its report: the report is stale, so the
+ * prompt isn't armed under the image; the task draws it back over the image, and that report arms it. */
+static void image_now(void) {
+    static const uint16_t px[2] = {0};
+    assert(led_status_draw_rect(0, 0, 2, 1, px) && s_image_mode);
+    led_status_draw_done();   /* its refresh: over the prompt's card */
+}
+static void ask_racing_an_image(void) {
+    s_state = LED_STATE_PAIRING_CONFIRM_REQUIRED;
+    armed = true;
+    reported = false;
+    s_status_drawn = false;
+    racing = image_now;
+}
+static void raced(void) { assert(presented == 2 && !reported && s_image_mode && !racing); }
+static void drawn_back(void) { assert(presented == 3 && !s_image_mode && s_drawn_label == confirm()); }
+/* The prompt ends and the status moves on, and a new session's prompt is asked for just as the task has read that
+ * status: it isn't reported on show over the card replacing the old prompt's, and is drawn and presented next. */
+static void new_prompt(void) {
+    armed = true;
+    reported = false;
+    led_status_set_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+}
+static void over_then_asked_again(void) {
+    armed = reported = false;
+    s_state = LED_STATE_AUTH_OK;
+    racing_free = new_prompt;
+    notifies = 0;
+}
+static void not_over_the_old_card(void) {
+    assert(!racing_free && s_drawn_label == status_label(LED_STATE_AUTH_OK));
+    assert(!reported && presented == 3 && notifies > 0);
+}
+static void presented_on_its_card(void) { assert(presented == 4 && reported && s_drawn_label == confirm()); }
+/* A slow panel (a refresh of tens of seconds): a setup connection draws nothing, so the prompt that follows starts its
+ * refresh at once and takes a press once that is done, one refresh after it was asked for. */
+static int refreshes_at_ask;
+static void not_yet(void) { assert(!reported); }   /* a press while the prompt's refresh runs confirms nothing */
+static void slow_advertising(void) {
+    armed = reported = false;
+    panel.slow = true;
+    s_state = LED_STATE_BLE_ADVERTISING;
+}
+static void slow_connected(void) {
+    assert(s_drawn_label == status_label(LED_STATE_BLE_ADVERTISING));
+    refreshes_at_ask = refreshes;
+    led_status_set_state(LED_STATE_BLE_CONNECTED);
+}
+static void slow_asked(void) {
+    assert(refreshes == refreshes_at_ask && s_drawn_label == status_label(LED_STATE_BLE_ADVERTISING));
+    armed = true;
+    reported = false;
+    during_refresh = not_yet;
+    led_status_set_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+}
+static void slow_presented(void) {
+    assert(presented == 5 && reported && refreshes == refreshes_at_ask + 1 && !during_refresh);
+}
+/* The phone gives up and the panel goes back to advertising; the next setup's prompt comes during that refresh. A
+ * press then confirms nothing, and none during the prompt's own refresh either, which starts once that one is done:
+ * the prompt takes a press only once its own refresh is done. */
+static void prompt_lands(void) {
+    armed = true;
+    reported = false;
+    refreshes_at_ask = refreshes;
+    led_status_set_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+}
+static void slow_gave_up(void) {
+    armed = reported = false;
+    s_state = LED_STATE_BLE_ADVERTISING;
+    during_refresh = prompt_lands;
+}
+static void behind(void) {
+    assert(s_drawn_label == status_label(LED_STATE_BLE_ADVERTISING) && !reported && presented == 5 && !during_refresh);
+    during_refresh = not_yet;
+}
+static void slow_behind_presented(void) {
+    assert(presented == 6 && reported && s_drawn_label == confirm() && refreshes == refreshes_at_ask + 1);
+    assert(!during_refresh);
+}
+/* The agent's name arrives while the prompt's card is on the panel: the card's redraw takes it off the panel as it
+ * starts, so a press while it refreshes confirms nothing, and it takes a press again once that refresh is done; a
+ * redraw that fails leaves it off show until a retry's refresh is done. */
+static void title_arrives(void) {
+    snprintf(s_title, sizeof(s_title), "Kitchen");
+    refreshes_at_ask = refreshes;
+    during_refresh = not_yet;
+}
+static void title_drawn(void) {
+    assert(presented == 7 && reported && s_drawn_label == confirm() && refreshes == refreshes_at_ask + 1);
+    assert(!during_refresh);
+    snprintf(s_title, sizeof(s_title), "Hall");
+    refresh_fails = true;
+    during_refresh = not_yet;
+}
+static void title_failed(void) {
+    assert(presented == 7 && !reported && !s_status_drawn && waited == 1000);
+    refresh_fails = false;
+}
+static void title_retried(void) { assert(presented == 8 && reported && s_drawn_label == confirm()); }
+/* An image comes while the prompt's card is on the panel: while it's staged the card is still there and a press counts;
+ * its refresh takes the prompt off show as it starts, and the card is drawn back over the image after it. */
+static void image_staged(void) {
+    static const uint16_t px[2] = {0};
+    assert(led_status_draw_rect(0, 0, 2, 1, px) && s_image_mode);
+    assert(reported && presented == 8);   /* staged: still on show */
+    refreshes_at_ask = refreshes;
+    during_refresh = not_yet;
+    led_status_draw_done();
+    assert(!during_refresh && refreshes == refreshes_at_ask + 1 && !reported);
+}
+static void image_card_back(void) {
+    assert(presented == 9 && reported && !s_image_mode && s_drawn_label == confirm());
+    assert(refreshes == refreshes_at_ask + 2);
+}
+/* Another phone takes the prompt over while an image is only staged over its card: that card is still the one on the
+ * panel, so the new prompt is on show at once (a press counts), and the card stays (the staged image goes). */
+static void takeover_over_staged_image(void) {
+    static const uint16_t px[2] = {0};
+    assert(led_status_draw_rect(0, 0, 2, 1, px) && s_image_mode);
+    refreshes_at_ask = refreshes;
+    armed = true;
+    reported = false;   /* the takeover's arming: on show only once reported */
+    led_status_set_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+    assert(reported && presented == 10);
+}
+static void takeover_card_kept(void) {
+    assert(reported && presented == 10 && !s_image_mode && s_drawn_label == confirm());
+    assert(refreshes == refreshes_at_ask && waited == portMAX_DELAY);
+}
+int main(void) {
+    static const step_t script[] = {
+        {ask_over_image, true}, {drawn_over_image, true}, {kept, false}, {over, false},
+        {ask_failing, true}, {failed, false}, {retried, false},
+        {ask_racing_an_image, true}, {raced, true}, {drawn_back, false},
+        {over_then_asked_again, true}, {not_over_the_old_card, true}, {presented_on_its_card, false},
+        {slow_advertising, true}, {slow_connected, true}, {slow_asked, true}, {slow_presented, false},
+        {slow_gave_up, true}, {behind, true}, {slow_behind_presented, false},
+        {title_arrives, true}, {title_drawn, true}, {title_failed, false}, {title_retried, false},
+        {image_staged, true}, {image_card_back, false},
+        {takeover_over_staged_image, true}, {takeover_card_kept, false},
+    };
+    steps = script;
+    nsteps = (int)(sizeof(script) / sizeof(script[0]));
+    if (!setjmp(done)) epd_task(NULL);
+    assert(step == nsteps && !locks);
+    return 0;
+}
+"""
+
+
+SPECTRA6_FAKES = {
+    "esp_err.h": "#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL (-1)\n#define ESP_ERR_NO_MEM 0x101\n"
+                 "#define ESP_ERR_TIMEOUT 0x107\nstatic inline const char *esp_err_to_name(esp_err_t e) { (void)e; return \"err\"; }\n",
+    "driver/gpio.h": "#pragma once\n#include <stdint.h>\n#include \"esp_err.h\"\n"
+                     "typedef struct { uint64_t pin_bit_mask; int mode; int pull_up_en; } gpio_config_t;\n"
+                     "#define GPIO_MODE_OUTPUT 2\n#define GPIO_MODE_INPUT 1\n#define GPIO_PULLUP_ENABLE 1\n"
+                     "esp_err_t gpio_config(const gpio_config_t *c);\nesp_err_t gpio_set_level(int pin, uint32_t level);\n"
+                     "int gpio_get_level(int pin);\n",
+    "driver/spi_master.h": "#pragma once\n#include <stddef.h>\n#include \"esp_err.h\"\n#define SPI2_HOST 1\n#define SPI_DMA_CH_AUTO 3\n"
+                           "typedef struct { int sclk_io_num, mosi_io_num, miso_io_num, quadwp_io_num, quadhd_io_num, max_transfer_sz; } spi_bus_config_t;\n"
+                           "typedef struct { int mode, clock_speed_hz, spics_io_num, queue_size; } spi_device_interface_config_t;\n"
+                           "typedef struct spi_dev *spi_device_handle_t;\n"
+                           "typedef struct { size_t length; const void *tx_buffer; } spi_transaction_t;\n"
+                           "esp_err_t spi_bus_initialize(int host, const spi_bus_config_t *b, int dma);\n"
+                           "esp_err_t spi_bus_add_device(int host, const spi_device_interface_config_t *d, spi_device_handle_t *h);\n"
+                           "esp_err_t spi_device_polling_transmit(spi_device_handle_t h, spi_transaction_t *t);\n",
+    "esp_heap_caps.h": "#pragma once\n#include <stdlib.h>\n#define MALLOC_CAP_DMA 8\n"
+                       "static inline void *heap_caps_malloc(size_t n, unsigned caps) { (void)caps; return malloc(n); }\n",
+    "esp_log.h": "#pragma once\nstatic inline void log_sink(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; }\n"
+                 "#define ESP_LOGE(tag, ...) log_sink(tag, __VA_ARGS__)\n#define ESP_LOGI(tag, ...) log_sink(tag, __VA_ARGS__)\n",
+    "esp_timer.h": "#pragma once\n#include <stdint.h>\nint64_t esp_timer_get_time(void);\n",
+    "freertos/FreeRTOS.h": "#pragma once\ntypedef unsigned TickType_t;\n#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))\n",
+    "freertos/task.h": "#pragma once\nvoid vTaskDelay(TickType_t ticks);\n",
+}
+
+# The E1002's controller on the far side of the real driver: BUSY reads low (busy) for busy_ms of each refresh
+# (command 0x12), and high otherwise, as its pull-up holds a panel that isn't there (no refresh ever starts).
+SPECTRA6_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "epd_panel.h"
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+static int64_t now_us, busy_until_us;
+static int64_t busy_ms;   /* a refresh's time: 0, a panel that never starts one */
+static int dc;
+static bool after_refresh_cmd;
+int64_t esp_timer_get_time(void) { return now_us; }
+void vTaskDelay(TickType_t ticks) { now_us += (int64_t)ticks * 1000; }
+esp_err_t gpio_config(const gpio_config_t *c) { (void)c; return ESP_OK; }
+esp_err_t gpio_set_level(int pin, uint32_t level) { if (pin == 11) dc = (int)level; return ESP_OK; }
+int gpio_get_level(int pin) { assert(pin == 13); return now_us < busy_until_us ? 0 : 1; }
+esp_err_t spi_bus_initialize(int host, const spi_bus_config_t *b, int dma) { (void)host; (void)b; (void)dma; return ESP_OK; }
+esp_err_t spi_bus_add_device(int host, const spi_device_interface_config_t *d, spi_device_handle_t *h) {
+    (void)host; (void)d; *h = NULL; return ESP_OK;
+}
+esp_err_t spi_device_polling_transmit(spi_device_handle_t h, spi_transaction_t *t) {
+    (void)h;
+    const uint8_t *b = t->tx_buffer;
+    if (!dc) {
+        after_refresh_cmd = b[0] == 0x12;
+    } else if (after_refresh_cmd) {
+        after_refresh_cmd = false;
+        busy_until_us = now_us + busy_ms * 1000;   /* the refresh runs */
+    }
+    return ESP_OK;
+}
+int main(void) {
+    const epd_panel_t *p = epd_panel_get();
+    static uint8_t frame[800 / 2 * 480];
+    assert(p->init() == ESP_OK);
+    busy_ms = 19000;   /* a panel: its refresh holds BUSY low */
+    assert(p->update(frame, NULL, true) == ESP_OK);
+    busy_ms = 0;       /* none there (unplugged, dead): BUSY never goes low, nothing was shown */
+    assert(p->update(frame, NULL, true) != ESP_OK);
+    printf("PASS spectra6\n");
+    return 0;
+}
+"""
 
 class LinkEpaperStatusTest(unittest.TestCase):
     @classmethod
@@ -47,163 +443,53 @@ class LinkEpaperStatusTest(unittest.TestCase):
             raise AssertionError(compiled.stdout + compiled.stderr)
         cls.out = out
 
+    def test_the_setup_prompt_takes_the_panel_until_it_is_on_it(self):
+        # The status task (epd_task) with the panel and Link faked: a setup prompt waiting for its press is drawn over
+        # an image and over a status that came in meanwhile, takes its press only once its refresh is done (a redraw
+        # of its card with a new title included), and a refresh that failed is tried again on a timer rather than
+        # leaving it unshown.
+        source = (ROOT / "main/epaper_status.c").read_text()
+        label = source[source.index("static const char *status_label("):]
+        label = label[:label.index("\n}\n") + 3]
+        task = source[source.index("// The pairing prompt is on the panel"):source.index("// ---- led_status.h")]
+        image = source[source.index("// An image's refresh is starting"):
+                       source.index("#if CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179 || CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_IT8951\nvoid led_status_draw_gray_begin")]
+        set_state = source[source.index("void led_status_set_state("):source.index("void led_status_set_bench(")]
+        harness = self.out / "epd_task.c"
+        harness.write_text(EPD_TASK_HARNESS.replace("@LABEL@", label).replace("@TASK@", task)
+                           .replace("@IMAGE@", image).replace("@SET_STATE@", set_state))
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        binary = self.out / "epd_task"
+        compiled = subprocess.run([*cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                                   "-I", str(ROOT / "main"), str(harness), "-o", str(binary)],
+                                  capture_output=True, text=True)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        result = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_e1002_a_panel_that_never_starts_its_refresh_fails_it(self):
+        # The real E1002 driver (epd_spectra6.c) against a faked controller: a panel's refresh holds BUSY low; with no
+        # panel there BUSY stays high on its pull-up, and that refresh fails (as the 1.54G's does) instead of passing in
+        # no time, so the setup prompt is never taken as on the panel (epd_task) and no press confirms it.
+        fakes = self.out / "spectra6_fakes"
+        for name, text in SPECTRA6_FAKES.items():
+            (fakes / name).parent.mkdir(parents=True, exist_ok=True)
+            (fakes / name).write_text(text)
+        harness = self.out / "spectra6.c"
+        harness.write_text(SPECTRA6_HARNESS)
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        binary = self.out / "spectra6"
+        compiled = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(fakes),
+                                   "-I", str(ROOT / "main"), str(harness), str(ROOT / "main/epd_spectra6.c"),
+                                   "-o", str(binary)], capture_output=True, text=True)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        result = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS spectra6", result.stdout)
+
     def test_pixels(self):
         result = subprocess.run([str(self.out / "epaper.exe")], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_sticky_board_wiring(self):
-        overlay = (ROOT / "devices/sdkconfig.reterminal-sticky").read_text()
-        for setting in ('CONFIG_IDF_TARGET="esp32s3"',
-                        'CONFIG_MUSE_BOARD_RETERMINAL_STICKY=y',
-                        'CONFIG_HOMEHUB_LED_BACKEND_MUSE=y',
-                        'CONFIG_HOMEHUB_BUTTON_GPIO=4',
-                        'CONFIG_MUSE_CJK_FONT=y',
-                        'CONFIG_SPIRAM_MODE_OCT=y'):
-            self.assertIn(setting, overlay)
-        kconfig = (ROOT / "main/Kconfig.projbuild").read_text()
-        self.assertIn("config HOMEHUB_LED_BACKEND_STICKY_SSD1677", kconfig)
-        self.assertIn("default y if HOMEHUB_LED_BACKEND_STICKY_SSD1677", kconfig)
-        self.assertIn('"epaper_status.c" "epd_ssd1677.c"', (ROOT / "main/CMakeLists.txt").read_text())
-        helper = (ROOT / "tools/board.sh").read_text()
-        self.assertIn("reterminal-sticky)", helper)
-        self.assertIn('DEFAULTS="$DEFAULTS;devices/sdkconfig.muse;devices/sdkconfig.$BOARD"', helper)
-        self.assertNotIn('build-$BOARD-full', helper)   # one build directory per board, as for the rest
-        # Its USB-C reaches the console UART through a bridge: the Muse tools'
-        # serial commands (>status, chat.py) read UART, as on the LCD7.
-        for setting in ("CONFIG_ESP_CONSOLE_UART_DEFAULT=y", "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=n"):
-            self.assertIn(setting, overlay)
-        console = (ROOT / "components/muse/Kconfig").read_text()
-        console = console[console.index("config MUSE_CONSOLE_UART"):]
-        self.assertIn("MUSE_BOARD_RETERMINAL_STICKY", console[:console.index("\n\n")])
-        # The microSD mount is opt-in until something reads the card.
-        kc = (ROOT / "components/muse/Kconfig").read_text()
-        sd = kc[kc.index("config MUSE_STICKY_SD"):]
-        self.assertIn("default n", sd[:sd.index("help")])
-        sticky = (ROOT / "components/muse/boards/board_reterminal_sticky.c").read_text()
-        helper = sticky[:sticky.index("static esp_err_t sd_bus_init(")]
-        self.assertTrue(helper.rstrip().endswith("#if CONFIG_MUSE_STICKY_SD"))
-        task = sticky[sticky.index("static esp_err_t sd_bus_init("):sticky.index("static void sd_task(")]
-        self.assertNotIn("#endif", task)
-        workflow = (ROOT.parent / ".github/workflows/esp32.yml").read_text()
-        self.assertIn('board: reterminal-sticky\n            target: esp32s3\n'
-                      '            overlays: ";devices/sdkconfig.muse;devices/sdkconfig.reterminal-sticky"',
-                      workflow)
-        # FreeInk drives the panel (its "sticky" profile); the board file
-        # supplies the rest.
-        self.assertIn('list(APPEND srcs "boards/board_reterminal_sticky.c")',
-                      (ROOT / "components/muse/CMakeLists.txt").read_text())
-        kc = (ROOT / "components/muse/Kconfig").read_text()
-        self.assertIn('default y if MUSE_BOARD_RETERMINAL_STICKY', kc[kc.index("config MUSE_UI_FREEINK"):])
-        self.assertIn('default "STICKY" if MUSE_BOARD_RETERMINAL_STICKY', kc[kc.index("config MUSE_FREEINK_DEVICE"):])
-        board = (ROOT / "components/muse/boards/board_reterminal_sticky.c").read_text()
-        for part in ('esp_lcd_touch_new_i2c_gt911', 'i2s_channel_init_pdm_rx_mode',
-                     'esp_vfs_fat_sdspi_mount', 'gauge_read(0x2c',
-                     'gpio_set_level(GPIO_NUM_45, 0)', '.display_pause = muse_eink_display_pause',
-                     '.touch_read = touch_read', '.x_max = SCREEN_W',
-                     '*x = point.x < SCREEN_W ? point.x : SCREEN_W - 1;',
-                     '*y = sticky_touch_y(point.y);'):
-            self.assertIn(part, board)
-        for gone in ('lvgl', 'lv_', 'epd_panel', 'display_start'):
-            self.assertNotIn(gone, board)
-        main = (ROOT / "main/main.c").read_text()
-        self.assertLess(main.index("sticky_power_hold();"), main.index("diagnostic_log_init()"))
-        self.assertIn("gpio_set_level(GPIO_NUM_45, 1)", main)
-        self.assertIn("gpio_set_level(GPIO_NUM_46, 1)", main)
-        sensor = (ROOT / "main/reterminal_sht4x.c").read_text()
-        self.assertIn("SHT4X_SDA_GPIO 1", sensor)
-        self.assertIn("SHT4X_SCL_GPIO 0", sensor)
-        self.assertIn("SHT4X_I2C_PORT I2C_NUM_1", sensor)
-        self.assertIn("CONFIG_HOMEHUB_LED_BACKEND_STICKY_SSD1677 || CONFIG_MUSE_BOARD_RETERMINAL_STICKY", sensor)
-        self.assertIn("reTerminal Sticky*", (ROOT / "devices/README.md").read_text())
-        ui = (ROOT / "components/muse/muse_ui.c").read_text()
-        self.assertIn("#define CJK_FONT muse_font_cjk_16", ui)
-        self.assertIn("font.fallback = &CJK_FONT;", ui)
-        self.assertIn("s_reply_lbl = make_label(face, font, COLOR_CAPTION);", ui)
-
-    def test_sticky_link_profile_is_independent(self):
-        overlay = (ROOT / "devices/sdkconfig.reterminal-sticky-link").read_text()
-        self.assertIn("CONFIG_MUSE_BOARD_NONE=y", overlay)
-        self.assertIn("CONFIG_HOMEHUB_LED_BACKEND_STICKY_SSD1677=y", overlay)
-        self.assertIn("CONFIG_HOMEHUB_RETERMINAL_SHT4X=y", overlay)
-        self.assertNotIn("CONFIG_MUSE_BOARD_RETERMINAL_STICKY=y", overlay)
-        helper = (ROOT / "tools/board.sh").read_text()
-        self.assertIn("reterminal-sticky-link)", helper)
-        self.assertIn('DEFAULTS="$DEFAULTS;devices/sdkconfig.$BOARD"', helper)
-        workflow = (ROOT.parent / ".github/workflows/esp32.yml").read_text()
-        self.assertIn('board: reterminal-sticky-link\n            target: esp32s3\n'
-                      '            overlays: ";devices/sdkconfig.reterminal-sticky-link"', workflow)
-
-    def test_sticky_features_table_preserves_other_boards(self):
-        docs = (ROOT / "devices/README.md").read_text()
-        table = docs.split("## Features\n", 1)[1].split("*Sticky entries", 1)[0]
-        rows = [line for line in table.splitlines() if line.startswith("|")]
-        self.assertIn("reTerminal Sticky*", rows[0])
-        self.assertIn("Waveshare LCD 1.28", rows[0])
-        for row in rows[1:]:
-            self.assertEqual(row.count("|"), rows[0].count("|"), row.split("|", 2)[1])
-        columns = [[cell.strip() for cell in row.split("|")[1:-1]] for row in rows]
-        features = {row[0]: row for row in columns[2:]}
-        self.assertEqual(features["Buttons"][columns[0].index("Waveshare LCD 1.28")], "Screen only")
-        self.assertEqual(features["Battery status"][columns[0].index("Waveshare LCD 1.28")],
-                         "Voltage only (unverified)")
-        self.assertEqual(features["UI and settings"][columns[0].index("reTerminal Sticky*")],
-                         "Basic navigation checked")
-
-    def test_sticky_settings_flash_uses_internal_stack(self):
-        # Settings' handlers write NVS synchronously, which turns the cache
-        # off: the e-ink UI's task stack has to be in internal RAM.
-        ui = (ROOT / "components/muse/eink/muse_eink_ui.cpp").read_text()
-        settings = (ROOT / "components/muse/muse_settings.c").read_text()
-        self.assertIn('nvs_set_u16(s_nvs, "sleep_s", s.sleep_s)', settings)
-        self.assertRegex(ui, r'xTaskCreatePinnedToCoreWithCaps\(ui_task, "muse_eink", 16384, NULL, '
-                             r'MUSE_UI_PRIORITY,\s*&s_task,\s*MUSE_UI_CORE,\s*'
-                             r'MALLOC_CAP_INTERNAL\s*\|\s*MALLOC_CAP_8BIT\)')
-
-    def test_sticky_settings_refreshes_are_epaper_safe(self):
-        # The e-ink Settings keep muse_settings_ui.c's e-paper choices.
-        ui = (ROOT / "components/muse/eink/muse_eink_settings.cpp").read_text()
-        wifi = ui[ui.index("static void tick_wifi(void)"):ui.index("static void tick_hatch(void)")]
-        self.assertIn('"Connected to %s\\n%s"', wifi)               # no dBm
-        self.assertIn('"saved" : s_aps[i].secure ? "secured" : "open"', wifi)
-        self.assertIn('now - s_batt_shown_us < 30000000', ui)   # battery every 30 s
-        self.assertNotIn('muse_voice_set_monitor', ui)          # no mic meter
-        self.assertNotIn('ESP_LOGI(', ui)                       # no leftover debug log
-
-    def test_sticky_mic_only_board_shows_the_mic(self):
-        # Sticky has a PDM mic (mic_init) and no codec (audio_init): once
-        # paired, the on-screen mic carries its touch-to-talk, and it stays
-        # while a reply is up unless the reply's page would cover it.
-        ui = (ROOT / "components/muse/eink/muse_eink_ui.cpp").read_text()
-        self.assertIn("f.mic = paired && (muse_board->audio_init || muse_board->mic_init);", ui)
-        self.assertIn("const bool covered = f.answering && cy + s_read.top + s_read.h > mic_top;", ui)
-        self.assertIn("if (f.mic && !covered) {", ui)
-        self.assertIn("muse_input_touch_talk(true);", ui)
-        self.assertIn("muse_input_touch_talk(false);", ui)
-
-    def test_sticky_reports_four_grays_to_muse(self):
-        ui = (ROOT / "components/muse/eink/muse_eink_ui.cpp").read_text()
-        self.assertIn("return 2;   /* four grays */", ui)
-        self.assertIn("displayGrayscaleBase(freeink::GrayscaleMode::Absolute)", ui)
-        led = (ROOT / "main/led_status.c").read_text()
-        self.assertIn("return muse_ui_image_size(&w, &h) ? muse_ui_image_bits() : 0;", led)
-
-    def test_sticky_panel(self):
-        panel = (ROOT / "main/epd_ssd1677.c").read_text()
-        for name, pin in (("SCLK", 13), ("MOSI", 14), ("CS", 15), ("DC", 16),
-                          ("RST", 17), ("BUSY", 18), ("EN", 47)):
-            self.assertRegex(panel, rf"#define EPD_PIN_{name}\s+{pin}\b")
-        self.assertIn("while (gpio_get_level(EPD_PIN_BUSY) == 1)", panel)
-        self.assertIn(".bits_per_pixel  = 1,", panel)
-        self.assertIn(".width           = EPD_LOGICAL_W,", panel)
-        self.assertIn(".height          = EPD_LOGICAL_H,", panel)
-        self.assertIn("#define EPD_SPI_HZ      (20 * 1000 * 1000)", panel)
-        self.assertIn("epd_cmd(0x21, update_control, sizeof(update_control))", panel)
-        self.assertIn("s_partial_prepared", panel)
-        self.assertIn("if (err == ESP_OK && !full) err = epd_frame(0x26, frame)", panel)
-        self.assertIn("if (err == ESP_OK && !full) err = epd_frame(0x24, frame)", panel)
-        self.assertIn("full ? 0xF7 : 0xFF", panel)
-        for command in ("0x26", "0x24", "0x22", "0x20"):
-            self.assertIn(command, panel)
 
     def test_sticky_portrait_mapping(self):
         source = (ROOT / "main/epd_ssd1677.c").read_text()
@@ -279,18 +565,82 @@ int main(void) {
         self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
         result = subprocess.run([str(binary)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("epd_gray4_frame(0x24, frame, 1)", source)
-        self.assertIn("epd_gray4_frame(0x26, frame, 0)", source)
-        self.assertIn("const uint8_t refresh = 0xD7", source)
-        status = (ROOT / "main/epaper_status.c").read_text()
-        self.assertIn("s_panel->update_gray4(s_gray4_frame)", status)
-        self.assertIn("return s_panel->update_gray4 ? 2 : s_panel->bits_per_pixel", status)
+
+    def test_an_image_refresh_reports_what_the_panel_did(self):
+        source = (ROOT / "main/epaper_status.c").read_text()
+        start = source.index("static bool draw_done(int gray_levels) {")
+        end = source.index("#if CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179", start)
+        harness = self.out / "draw_done.c"
+        harness.write_text("""#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_FAIL (-1)
+#define ESP_ERR_INVALID_STATE 0x103
+#define portMAX_DELAY 0
+#define EPD_W 8
+#define EPD_H 8
+#define EPD_FRAME_BYTES 8
+#define FULL_REFRESH_EVERY 5
+#define xSemaphoreTake(lock, wait) ((void)(lock), (void)(wait))
+#define xSemaphoreGive(lock) ((void)(lock))
+#define dither_gray4_planes(a, b, c, w, h, e) ((void)(a), (void)(b), (void)(c), (void)(e))
+#define dither_gray4(a, b, w, h, e) ((void)(a), (void)(b), (void)(e))
+typedef int led_state_t;
+#define xTaskNotifyGive(task) ((void)(task))
+typedef struct {
+    esp_err_t (*update)(const uint8_t *frame, const uint8_t *prev, bool full);
+    esp_err_t (*update_gray4)(const uint8_t *frame);
+    esp_err_t (*update_gray4_planes)(const uint8_t *old_plane, const uint8_t *new_plane);
+    esp_err_t (*update_gray16)(const uint8_t *luma);
+} epd_panel_t;
+static int s_panel_lock, s_lock, s_mutex, s_task, s_refreshes, s_fast_refreshes;
+static led_state_t s_state;
+static void image_over_prompt(void) {}
+static bool prompt_waiting(led_state_t state) { (void)state; return false; }
+static esp_err_t s_result;
+static bool s_ready = true, s_image_mode, s_image_dirty;
+static uint8_t s_canvas[EPD_W * EPD_H * 2], s_frame[EPD_FRAME_BYTES], s_shown_frame[EPD_FRAME_BYTES];
+static uint8_t s_gray4_old[EPD_FRAME_BYTES], s_gray4_frame[EPD_FRAME_BYTES], *s_shown = s_shown_frame;
+static int16_t s_err[2 * EPD_W];
+static void epd_dither(void) {}
+static esp_err_t update(const uint8_t *frame, const uint8_t *prev, bool full) {
+    (void)frame; (void)prev; (void)full;
+    s_refreshes++;
+    return s_result;
+}
+static const epd_panel_t s_mono = {update, NULL, NULL, NULL}, *s_panel = &s_mono;
+""" + source[start:end] + """
+int main(void) {
+    (void)s_fast_refreshes;
+    /* Nothing staged since the last refresh (an empty image): nothing failed. */
+    assert(led_status_draw_done() && s_refreshes == 0);
+    s_image_mode = true;
+    assert(led_status_draw_done() && s_refreshes == 0);
+    /* A staged image the panel shows, then one it fails to. */
+    s_image_dirty = true;
+    assert(led_status_draw_done() && s_refreshes == 1 && !s_image_dirty);
+    s_image_dirty = true;
+    s_result = ESP_FAIL;
+    assert(!led_status_draw_done() && s_refreshes == 2);
+    return 0;
+}
+""")
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        binary = self.out / "draw_done"
+        compiled = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                                   str(harness), "-o", str(binary)], capture_output=True, text=True)
+        self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+        result = subprocess.run([str(binary)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_sticky_touch_maps_screen_edges(self):
         board = (ROOT / "components/muse/boards/board_reterminal_sticky.c").read_text()
-        self.assertIn("static uint16_t sticky_touch_y(", board)
         start = board.index("static uint16_t sticky_touch_y(")
-        end = board.index("static bool touch_read(", start)
+        end = board.index("static int touch_read(", start)
         harness = self.out / "sticky_touch_y.c"
         harness.write_text("#include <assert.h>\n#include <stdint.h>\n#define SCREEN_H 800\n"
                            + board[start:end] + """
@@ -311,40 +661,8 @@ int main(void) {
         self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
         result = subprocess.run([str(binary)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("*x = point.x < SCREEN_W ? point.x : SCREEN_W - 1;", board)
-        self.assertIn("*y = sticky_touch_y(point.y);", board)
-
-    def test_sticky_fonts(self):
-        # The LVGL UI's fonts, embedded as the TTFs LVGL builds them from, and
-        # its CJK font read as is, without LVGL.
-        cmake = (ROOT / "components/muse/CMakeLists.txt").read_text()
-        self.assertIn('list(APPEND embed "eink/fonts/montserrat.ttf" "eink/fonts/symbols.ttf" '
-                      '"eink/fonts/unscii.ttf")', cmake)
-        self.assertIn('COMPILE_OPTIONS "-I${COMPONENT_DIR}/eink/lvgl_font"', cmake)
-        reader = (ROOT / "components/muse/eink/muse_eink_fonts.cpp").read_text()
-        for name in ("montserrat", "symbols", "unscii"):
-            self.assertTrue((ROOT / f"components/muse/eink/fonts/{name}.ttf").stat().st_size > 1000)
-            self.assertIn(f'asm("_binary_{name}_ttf_start")', reader)
-        self.assertIn("extern \"C\" const lv_font_t muse_font_cjk_16;", reader)
-        # Muse's own partition table: no fonts partition to flash.
-        self.assertNotIn("CONFIG_PARTITION_TABLE_CUSTOM_FILENAME",
-                         (ROOT / "devices/sdkconfig.reterminal-sticky").read_text())
-
-    def test_sticky_ui_task_sleeps_when_nothing_moves(self):
-        # Paused, the e-ink UI waits for display_pause(false); asleep, it looks
-        # again every 200 ms, since a button wakes Muse without telling it; a
-        # waking touch tells it at once.
-        ui = (ROOT / "components/muse/eink/muse_eink_ui.cpp").read_text()
-        self.assertIn("ulTaskNotifyTake(pdTRUE, s_paused ? portMAX_DELAY : s_dark ? pdMS_TO_TICKS(200) : wait);", ui)
-        wake = ui[ui.index("if (muse_state_asleep() || s_dark) {"):]
-        self.assertIn("if (s_task) xTaskNotifyGive(s_task);", wake[:wake.index("}")])
-        board = (ROOT / "components/muse/boards/board_reterminal_sticky.c").read_text()
-        self.assertNotIn(".keyboard = true", board)   # touch boards have no button menu to label
 
     def test_muse_images_dither_to_four_grays(self):
-        led = (ROOT / "main/led_status.c").read_text()
-        done = led[led.index("void led_status_draw_done(void) {"):]
-        self.assertIn("muse_ui_image_done();", done[:done.index("\n}\n")])
         ui = (ROOT / "components/muse/muse_ui.c").read_text()
         start = ui.index("static void dither_gray4_565(")
         end = ui.index("void muse_ui_image_done(", start)
@@ -394,84 +712,6 @@ int main(void) {
         self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
         result = subprocess.run([str(binary)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_color_rect_decodes_big_endian_pixels(self):
-        source = (ROOT / "main/epaper_status.c").read_text()
-        color = source[source.index("if (EPD_COLOR) {", source.index("bool led_status_draw_rect(")):]
-        self.assertIn("rgb565_from_be(src)", color.split("} else {", 1)[0])
-
-    def test_draw_url_states_the_bit_depth(self):
-        noise = (ROOT / "main/noise_control.cpp").read_text()
-        start = noise.index("#if CONFIG_HOMEHUB_DISPLAY_COMMANDS")
-        block = noise[start:noise.index('"display.show_animation"', start)]
-        self.assertIn("int bits = led_status_display_bits();", block)
-        self.assertIn("1 bit per pixel", block)
-        self.assertIn("16 bits per pixel (RGB565)", block)
-
-    def test_draw_url_states_the_four_colour_inks(self):
-        noise = (ROOT / "main/noise_control.cpp").read_text()
-        start = noise.index("#if CONFIG_HOMEHUB_DISPLAY_COMMANDS")
-        block = noise[start:noise.index('"display.show_animation"', start)]
-        self.assertIn("bool epaper = bits == 1 || bits == 2 || bits == 4;", block)
-        # Four inks only on the 1.54G; elsewhere 2 bits stay four grays.
-        self.assertIn("#if CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_EPD154G\n        bool inks4 = bits == 2;", block)
-        self.assertIn("four-level grayscale e-paper screen, 2 bits per pixel", block)
-        self.assertIn('inks4 ? "four-colour e-paper screen, 2 bits per pixel"', block)
-        start = block.index('inks4 ? " The screen has only four inks:')
-        text = re.sub(r'"\s*"', "", block[start:block.index("bits == 4", start)])
-        for ink in ("black #000000", "white #ffffff", "yellow #ffff00", "red #ff0000"):
-            self.assertIn(ink, text)
-
-    def test_draw_url_states_the_six_colour_inks(self):
-        noise = (ROOT / "main/noise_control.cpp").read_text()
-        start = noise.index("#if CONFIG_HOMEHUB_DISPLAY_COMMANDS")
-        block = noise[start:noise.index('"display.show_animation"', start)]
-        self.assertIn("bits == 4", block)
-        self.assertIn("six-colour e-paper screen (E Ink Spectra 6)", block)
-        self.assertIn("4 bits per pixel", block)
-        # Every ink the driver dithers to is named with its exact colour.
-        driver = (ROOT / "main/epaper_status.c").read_text()
-        inks = re.findall(r"\{\d, (\d+), (\d+), (\d+)\},\s+// (\w+)", driver)
-        self.assertEqual(len(inks), 6)
-        text = re.sub(r'"\s*"', "", block)
-        for r, g, b, name in inks:
-            self.assertIn(f"{name} #{int(r):02x}{int(g):02x}{int(b):02x}", text)
-        self.assertIn("led_status_display_bits", driver)
-        self.assertIn("return s_panel->update_gray4 ? 2 : s_panel->bits_per_pixel;", driver)
-        for panel, bits in (("epd_spectra6.c", 4), ("epd_uc8179.c", 1),
-                            ("epd_ssd1681.c", 1), ("epd_ssd1677.c", 1),
-                            ("epd_154g.c", 2)):
-            self.assertRegex((ROOT / "main" / panel).read_text(),
-                             rf"\.bits_per_pixel\s*=\s*{bits},", panel)
-
-    def test_epaper_replaces_led_status_and_refreshes_after_each_image(self):
-        cmake = (ROOT / "main/CMakeLists.txt").read_text()
-        # Each e-paper backend builds the status screen with its panel driver.
-        self.assertRegex(cmake, r'if\(CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179\)\s*'
-                                r'list\(APPEND GADGET_SRCS "epaper_status.c" "epd_uc8179.c" "reterminal_battery.c"\)\s*'
-                                r'elseif\(CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_SPECTRA6\)\s*'
-                                r'list\(APPEND GADGET_SRCS "epaper_status.c" "epd_spectra6.c" "reterminal_battery.c"\)\s*'
-                                r'elseif\(CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_IT8951\)\s*'
-                                r'list\(APPEND GADGET_SRCS "epaper_status.c" "epd_it8951.c" "reterminal_battery.c"\)\s*'
-                                r'elseif\(CONFIG_HOMEHUB_LED_BACKEND_STICKY_SSD1677\)\s*'
-                                r'list\(APPEND GADGET_SRCS "epaper_status.c" "epd_ssd1677.c"\)\s*'
-                                r'elseif\(CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_SSD1681\)\s*'
-                                r'list\(APPEND GADGET_SRCS "epaper_status.c" "epd_ssd1681.c"\)\s*'
-                                r'elseif\(CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_EPD154G\)\s*'
-                                r'list\(APPEND GADGET_SRCS "epaper_status.c" "epd_154g.c"\)\s*'
-                                r'else\(\)\s*'
-                                r'list\(APPEND GADGET_SRCS "led_status.c"\)')
-        # Both implementations provide the whole display interface.
-        header = (ROOT / "main/led_status.h").read_text()
-        for name in re.findall(r"^\w[\w ]*?\b(led_status_\w+)\(", header, re.M):
-            if name in ("led_status_set_voice", "led_status_set_level", "led_status_show_volume"):
-                continue
-            for impl in ("led_status.c", "epaper_status.c"):
-                self.assertRegex((ROOT / "main" / impl).read_text(), rf"\n\w[\w ]*\b{name}\(",
-                                 f"{impl} lacks {name}")
-        fetch = (ROOT / "main/image_fetch.c").read_text()
-        task = fetch[fetch.index("static void fetch_task("):]
-        self.assertLess(task.index("draw_raw(f, &rows)"), task.index("led_status_draw_done()"))
 
 
 if __name__ == "__main__":

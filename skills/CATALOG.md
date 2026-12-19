@@ -1,6 +1,6 @@
 # Skill Catalog
 
-63 active skills: 61 device/family skills, one shared Google Cast skill, and one Linux wake-word setup skill.
+67 active skills: 65 device/family skills, one shared Google Cast skill, and one Linux wake-word setup skill.
 Use the matching device skill for model compatibility, setup, safety and supported operations.
 
 ## Gadget setup
@@ -65,6 +65,7 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [iRobot Roomba / Braava](gadget-irobot-roomba-braava/SKILL.md) — compatible local status and cleaning commands.
 - [Roborock](gadget-roborock-vacuums/SKILL.md) — compatible encrypted local TCP control.
 - [eufy RoboVac, Tuya models](gadget-eufy-robovac-tuya/SKILL.md) — mapped local commands; not AIOT/X10.
+- [Dreame vacuums](gadget-dreame-vacuums/SKILL.md) — cloud only; needs internet and a Dreamehome account: status, start/pause/dock, suction, mode and room cleaning; water level is read-only on self-wash-base models.
 
 ## Gateways and firmware families
 
@@ -76,8 +77,10 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [ESPHome devices](gadget-esphome-devices/SKILL.md) — entities exposed by installed firmware.
 - [Tuya Wi-Fi devices](gadget-tuya-wifi-devices/SKILL.md) — confirmed local protocol, keys and datapoint map.
 - [Ecowitt gateways](gadget-ecowitt-gateways/SKILL.md) — read-only live weather from the user's own station.
+- [WeatherXM WG1200](gadget-weatherxm-wg1200/SKILL.md) — outdoor LoRa weather telemetry, indoor pressure, sky-camera checks and 480x480 display cards.
 - [Tuya cloud devices](gadget-tuya-cloud-devices/SKILL.md) — cloud only; needs internet and a Tuya end-user API key: status, confirmed control, weather, stats and snapshots.
 - [SinricPro cloud devices](gadget-sinricpro-cloud-devices/SKILL.md) — cloud only; needs internet and a SinricPro API key: state, actions, scenes and schedules.
+- [Xiaomi Mijia cloud devices](gadget-xiaomi-mijia-cloud-devices/SKILL.md) — cloud only; needs internet, a Linux Home Link and a mainland China Mi Home account: status, capped changes with confirmation codes, scenes; locks status-only.
 
 ## Read-only network and camera access
 
@@ -86,6 +89,7 @@ Use the matching device skill for model compatibility, setup, safety and support
 - [UPnP internet gateways](gadget-upnp-internet-gateways/SKILL.md) — read-only WAN link status, connection uptime and traffic counters from a router with UPnP turned on.
 - [Wyze RTSP cameras](gadget-wyze-rtsp-cameras/SKILL.md) — viewing/capture with compatible legacy firmware already installed.
 - [yi-hack cameras](gadget-yi-hack-cameras/SKILL.md) — snapshots/TCP streams with compatible firmware already installed.
+- [Thingino cameras](gadget-thingino-cameras/SKILL.md) — HTTP snapshots or TCP RTSP frames from cameras already running Thingino firmware.
 
 ## Vehicles and climate
 

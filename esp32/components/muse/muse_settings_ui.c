@@ -33,6 +33,7 @@
 #include "esp_system.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
+#include "mbedtls/platform_util.h"
 #include "sdkconfig.h"
 #if CONFIG_ESP_HOSTED_ENABLED
 #include "esp_wifi.h"
@@ -70,6 +71,15 @@
 #endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
+#endif
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+#include <math.h>
+#include "esp_log.h"
+#include "esp_random.h"
+#include "boards/board_wxm_wg1200.h"
+#include "wg1200_card_prompt.h"
+#include "wg1200_weather.h"
+#include "wxm_boot_mgr.h"
 #endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 #include "muse_call.h"
@@ -227,7 +237,10 @@ static bool s_proxy_saving;
 #if CONFIG_MUSE_UI_THEME
 static lv_obj_t *s_appearance,*s_appearance_mode,*s_home_appearance,*s_appearance_status;
 #endif
-static lv_obj_t *s_home, *s_wifi, *s_hatch, *s_ble, *s_sound, *s_sleep, *s_battery, *s_power, *s_text;
+static lv_obj_t *s_home, *s_wifi, *s_muse, *s_ble, *s_sound, *s_sleep, *s_battery, *s_power, *s_text;
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+static lv_obj_t *s_weather, *s_weatherxm;
+#endif
 #if CONFIG_MUSE_AVATAR_SYNC
 static lv_obj_t *s_avatar, *s_avatar_source, *s_avatar_status, *s_home_avatar, *s_avatar_refresh;
 #endif
@@ -255,13 +268,16 @@ static const page_t *s_page;       /* the sub-page on show (NULL: Settings) */
 static bool s_going_back;
 
 /* Home values. */
-static lv_obj_t *s_home_wifi, *s_home_hatch, *s_home_ble, *s_home_sound, *s_home_sleep, *s_home_battery, *s_about;
+static lv_obj_t *s_home_wifi, *s_home_muse, *s_home_ble, *s_home_sound, *s_home_sleep, *s_home_battery, *s_about;
 static lv_obj_t *s_home_talk, *s_home_about, *s_home_power, *s_home_dev, *s_home_pass, *s_home_pass_val;
 static lv_obj_t *s_home_restart;
 static lv_obj_t *s_home_face;   /* Watch face */
 static int64_t s_power_armed_us, s_restart_armed_us;
 #if CONFIG_MUSE_VIDEO
 static lv_obj_t *s_home_camera;
+#endif
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+static lv_obj_t *s_home_weather, *s_home_weatherxm;
 #endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 static lv_obj_t *s_home_call;
@@ -279,11 +295,12 @@ static int64_t s_forget_armed_us;
 static char s_join_ssid[MUSE_SSID_MAX + 1];
 
 /* Muse page. */
-static lv_obj_t *s_hatch_status, *s_hatch_host, *s_hatch_vm, *s_hatch_token, *s_hatch_sdk_token;
+static lv_obj_t *s_muse_status, *s_muse_host, *s_muse_vm, *s_muse_token, *s_muse_sdk_token;
 static lv_obj_t *s_link_status, *s_link_reset_lbl;
 static int64_t s_link_reset_armed_us;
 static int64_t s_sdk_token_bad_us;   /* when an invalid SDK token was entered */
 static int64_t s_host_bad_us;        /* when a server this build refuses was entered */
+static int64_t s_token_bad_us;       /* when a device token the store refused was entered */
 
 /* Bluetooth page. */
 static lv_obj_t *s_ble_sw, *s_ble_status;
@@ -294,6 +311,7 @@ static lv_obj_t *s_notes_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
 static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
+static bool s_vol_live, s_gain_live;   /* a drag set it live and hasn't ended (saved or put back) */
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
@@ -313,6 +331,10 @@ static int s_sleep_shown = -1;
 static const char *const CHARGED_NAMES[] = { "Always", "Never" };
 static lv_obj_t *s_chg_checks[2], *s_chg_rows[2];
 static int s_chg_shown = -1;
+/* Rotation, where the board can turn its screen (muse_board_t.set_rotation). */
+static const char *const ROTATION_NAMES[] = { "Upright", "90\xc2\xb0 clockwise", "Upside down", "90\xc2\xb0 counterclockwise" };
+static lv_obj_t *s_rot_checks[4], *s_rot_popup, *s_rot_btn_lbl;
+static int s_rot_pending;
 
 /* Battery page. */
 static lv_obj_t *s_batt_status, *s_batt_level, *s_batt_drain, *s_batt_full, *s_batt_off, *s_batt_slept, *s_batt_wakes,
@@ -387,7 +409,11 @@ static bool narrow_panel(void)
  * brightness is on Display) and no mic meter. */
 static bool screen_only(void)
 {
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    return false;
+#else
     return !muse_board->audio_init && !muse_board->mic_init && !muse_board->epaper;
+#endif
 }
 
 static void single_line(lv_obj_t *l, int width)
@@ -398,6 +424,22 @@ static void single_line(lv_obj_t *l, int width)
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
 }
 
+/* Every Settings font carries the degree sign (the type fonts and their
+ * Montserrat fallback), so text whose only non-ASCII is that keeps it. */
+static bool degree_only(const char *text)
+{
+    bool deg = false;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if (p[0] == 0xC2 && p[1] == 0xB0) {
+            deg = true;
+            p++;
+        } else if (*p & 0x80) {
+            return false;
+        }
+    }
+    return deg;
+}
+
 static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, const char *text)
 {
     char shown[SHOWN_MAX];
@@ -405,7 +447,7 @@ static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, 
     lv_obj_set_style_text_font(l, lang_font(font), 0);
     muse_theme_set_style_text_color(l, lv_color_hex(color), 0);
     text = T(text);
-    lv_label_set_text(l, muse_lang_showable(text) ? text : muse_text_showable(text, shown, sizeof(shown)));
+    lv_label_set_text(l, muse_lang_showable(text) || degree_only(text) ? text : muse_text_showable(text, shown, sizeof(shown)));
     return l;
 }
 
@@ -413,7 +455,7 @@ static void set_text(lv_obj_t *l, const char *text)
 {
     char shown[SHOWN_MAX];
     text = T(text);
-    if (!muse_lang_showable(text)) {
+    if (!muse_lang_showable(text) && !degree_only(text)) {
         text = muse_text_showable(text, shown, sizeof(shown));
     }
     if (strcmp(lv_label_get_text(l), text) != 0) {
@@ -809,6 +851,7 @@ static lv_obj_t *slider(lv_obj_t *list, const char *text, int lo, int hi, int va
     lv_obj_set_ext_click_area(s, 16);
     lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(s, cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s, cb, LV_EVENT_PRESS_LOST, NULL);
 
     lv_obj_t *spacer = lv_obj_create(c);   /* room below the slider */
     lv_obj_remove_style_all(spacer);
@@ -887,6 +930,11 @@ static lv_obj_t *dev_row(lv_obj_t *list, const char *text)
     return label(c, s_font_value, COLOR_ACCENT, "");
 }
 
+/* ---- The firmware's last reset and restart ----
+ * With CONFIG_MUSE_SETTINGS_RESTART_HOOKS the firmware defines both, in any of its files, and there are no defaults
+ * here: a default would satisfy the link, and hooks in a file nothing else needs would be left out. Off, as on every
+ * board here, these: */
+#if !CONFIG_MUSE_SETTINGS_RESTART_HOOKS
 /* Why the chip last reset, for About. */
 static const char *reset_name(esp_reset_reason_t r)
 {
@@ -904,16 +952,16 @@ static const char *reset_name(esp_reset_reason_t r)
     }
 }
 
-/* The firmware's own record (muse_restart) may replace this with more detail. */
-__attribute__((weak)) const char *muse_settings_ui_last_reset(void)
+const char *muse_settings_ui_last_reset(void)
 {
     return reset_name(esp_reset_reason());
 }
 
-__attribute__((weak)) void muse_settings_ui_restart(void)
+void muse_settings_ui_restart(void)
 {
-    muse_restart(MUSE_RESTART_CONSOLE);   /* a planned restart, marked as one */
+    muse_restart_soon(MUSE_RESTART_CONSOLE);   /* a planned restart, marked as one, off LVGL's stack */
 }
+#endif
 
 /* ---------- navigation ---------- */
 
@@ -921,8 +969,20 @@ static void forget_controls(lv_obj_t *p);
 
 static void drop(lv_obj_t *p)
 {
+    if (p == s_sleep) {
+        muse_ui_preview_brightness(-1);   /* a brightness drag the page goes from under ends its preview too */
+    }
+    if (p == s_sound && s_vol_live) {   /* ...and a volume or mic gain drag is put back */
+        muse_audio_set_volume(muse_settings_volume());
+    }
+    if (p == s_sound && s_gain_live) {
+        muse_audio_set_mic_gain(muse_audio_mic_gain());
+    }
+    if (p == s_sound) {
+        s_vol_live = s_gain_live = false;
+    }
     forget_controls(p);   /* the bench's named controls never point into a freed page */
-    lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
+    lv_obj_t **const pages[] = { &s_wifi, &s_muse, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
 #if CONFIG_MUSE_UI_THEME
@@ -930,6 +990,9 @@ static void drop(lv_obj_t *p)
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
                                  &s_avatar,
+#endif
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+                                 &s_weather, &s_weatherxm,
 #endif
     };
     for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
@@ -946,7 +1009,7 @@ static void vib_leave(void);
  * under Vibration), freed on the way back to Settings. */
 static void drop_all_but(lv_obj_t *keep)
 {
-    lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
+    lv_obj_t **const pages[] = { &s_wifi, &s_muse, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
 #if CONFIG_MUSE_UI_THEME
@@ -1087,7 +1150,7 @@ static void on_text_ready(lv_event_t *e)
         done(text);
     }
     if (text) {
-        memset(text, 0, strlen(text));
+        mbedtls_platform_zeroize(text, strlen(text));
         free(text);
     }
 }
@@ -1615,60 +1678,60 @@ static void tick_wifi(void)
 
 /* ---------- Muse ---------- */
 
-static void on_hatch_host_done(const char *text)
+static void on_muse_host_done(const char *text)
 {
-    s_host_bad_us = muse_settings_set_hatch_host(text) ? 0 : esp_timer_get_time();
+    s_host_bad_us = muse_settings_set_server_host(text) ? 0 : esp_timer_get_time();
 }
-static void on_hatch_vm_done(const char *text) { muse_settings_set_hatch_vm(text); }
+static void on_muse_vm_done(const char *text) { muse_settings_set_vm_id(text); }
 
-static void on_hatch_token_done(const char *text)
+static void on_muse_token_done(const char *text)
 {
     if (text[0]) {
-        muse_settings_set_hatch_token(text, false);
+        s_token_bad_us = muse_settings_set_device_token(text, false) == ESP_OK ? 0 : esp_timer_get_time();
     }
 }
 
 /* A valid token is stored and the device restarts to use it. */
-static void on_hatch_sdk_token_done(const char *text)
+static void on_muse_sdk_token_done(const char *text)
 {
     if (text[0] && !muse_link_sdk_token_set(text)) {
         s_sdk_token_bad_us = esp_timer_get_time();
     }
 }
 
-static void on_hatch_sdk_token(lv_event_t *e)
+static void on_muse_sdk_token(lv_event_t *e)
 {
     (void)e;
     open_text("SDK token", "", true, 48 /* mgst_ and 43 more */, "Empty keeps the current one; a new one restarts",
-              on_hatch_sdk_token_done, s_hatch);
+              on_muse_sdk_token_done, s_muse);
 }
 
-static void on_hatch_host(lv_event_t *e)
+static void on_muse_host(lv_event_t *e)
 {
     (void)e;
     char host[MUSE_HOST_MAX + 1];
-    muse_settings_hatch_host(host);
-    open_text("Muse server", host, false, MUSE_HOST_MAX, "Empty for the default", on_hatch_host_done, s_hatch);
+    muse_settings_server_host(host);
+    open_text("Muse server", host, false, MUSE_HOST_MAX, "Empty for the default", on_muse_host_done, s_muse);
 }
 
-static void on_hatch_vm(lv_event_t *e)
+static void on_muse_vm(lv_event_t *e)
 {
     (void)e;
     char vm[MUSE_VM_MAX + 1];
-    muse_settings_hatch_vm(vm);
-    open_text("VM ID", vm, false, MUSE_VM_MAX, "Optional", on_hatch_vm_done, s_hatch);
+    muse_settings_vm_id(vm);
+    open_text("VM ID", vm, false, MUSE_VM_MAX, "Optional", on_muse_vm_done, s_muse);
 }
 
-static void on_hatch_token(lv_event_t *e)
+static void on_muse_token(lv_event_t *e)
 {
     (void)e;
-    open_text("Device token", "", true, MUSE_TOKEN_MAX, "Empty keeps the current one", on_hatch_token_done, s_hatch);
+    open_text("Device token", "", true, MUSE_TOKEN_MAX, "Empty keeps the current one", on_muse_token_done, s_muse);
 }
 
-static void on_hatch_test(lv_event_t *e)
+static void on_muse_test(lv_event_t *e)
 {
     (void)e;
-    muse_hatch_test();
+    muse_chat_test();
 }
 
 /* Two taps within a few seconds: this wipes Wi-Fi and the Muse app pairing. */
@@ -1685,56 +1748,61 @@ static void on_link_reset(lv_event_t *e)
     set_text(s_link_reset_lbl, "Tap again to reset");
 }
 
-static void build_hatch_page(lv_obj_t *tile)
+static void build_muse_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
-    s_hatch = page(tile, "Muse", true, &list);
+    s_muse = page(tile, "Muse", true, &list);
     s_link_reset_armed_us = 0;
     s_link_status = note(list, "");
-    s_hatch_status = note(list, "");
-    row(list, NULL, "Server", &s_hatch_host, on_hatch_host, NULL);
-    row(list, NULL, "VM ID", &s_hatch_vm, on_hatch_vm, NULL);
-    row(list, NULL, "Device token", &s_hatch_token, on_hatch_token, NULL);
-    row(list, NULL, "SDK token", &s_hatch_sdk_token, on_hatch_sdk_token, NULL);
-    button(list, "Test connection", COLOR_ACCENT, on_hatch_test, NULL);
+    s_muse_status = note(list, "");
+    row(list, NULL, "Server", &s_muse_host, on_muse_host, NULL);
+    row(list, NULL, "VM ID", &s_muse_vm, on_muse_vm, NULL);
+    row(list, NULL, "Device token", &s_muse_token, on_muse_token, NULL);
+    row(list, NULL, "SDK token", &s_muse_sdk_token, on_muse_sdk_token, NULL);
+    button(list, "Test connection", COLOR_ACCENT, on_muse_test, NULL);
     note(list, "Pair with the Muse app to use your account; a device token here overrides it, and a long one is easier to send over Bluetooth. The VM ID picks one of your VMs. The SDK token is from gadgets.muse.ai; one set here replaces the firmware's. It shows as its length and the start of its SHA-256, never any of it. Reset pairing is on the Bluetooth page.");
 }
 
-static void tick_hatch(void)
+static void tick_muse(void)
 {
     char link[96];
-    const char *paired = !muse_link_hatch_linked()    ? "not paired"
+    const char *paired = !muse_link_vm_linked()    ? "not paired"
                          : muse_link_sdk_token_changed() ? "paired with another SDK token, pair again to use this one"
                                                          : "paired";
     snprintf(link, sizeof(link), T("Muse app: %s\n%s"), T(paired), T(muse_link_state_name(muse_link_state())));
     set_text(s_link_status, link);
-    muse_hatch_status_t h;
-    muse_hatch_status(&h);
+    muse_chat_status_t h;
+    muse_chat_status(&h);
     char buf[96];
     if (h.detail[0]) {
-        snprintf(buf, sizeof(buf), "%s\n%s", T(muse_hatch_state_name(h.state)), h.detail);
+        snprintf(buf, sizeof(buf), "%s\n%s", T(muse_chat_state_name(h.state)), h.detail);
     } else {
-        strlcpy(buf, muse_hatch_state_name(h.state), sizeof(buf));
+        strlcpy(buf, muse_chat_state_name(h.state), sizeof(buf));
     }
-    set_text(s_hatch_status, buf);
-    muse_theme_set_style_text_color(s_hatch_status, lv_color_hex(h.state == MUSE_HATCH_REACHABLE ? COLOR_OK :
-                                                             h.state == MUSE_HATCH_UNREACHABLE ? COLOR_WARN : COLOR_DIM), 0);
+    set_text(s_muse_status, buf);
+    muse_theme_set_style_text_color(s_muse_status, lv_color_hex(h.state == MUSE_CHAT_REACHABLE ? COLOR_OK :
+                                                             h.state == MUSE_CHAT_UNREACHABLE ? COLOR_WARN : COLOR_DIM), 0);
 
     char host[MUSE_HOST_MAX + 1], vm[MUSE_VM_MAX + 1];
-    muse_settings_hatch_host(host);
-    muse_settings_hatch_vm(vm);
+    muse_settings_server_host(host);
+    muse_settings_vm_id(vm);
     if (s_host_bad_us && esp_timer_get_time() - s_host_bad_us < 5000000) {
-        set_text(s_hatch_host, "Not allowed");
+        set_text(s_muse_host, "Not allowed");
     } else {
         s_host_bad_us = 0;
-        set_text(s_hatch_host, host);
+        set_text(s_muse_host, host);
     }
     /* One set here, else the one it connected to. */
-    set_text(s_hatch_vm, vm[0] ? vm : h.vm_id[0] ? h.vm_id : "Not set");
+    set_text(s_muse_vm, vm[0] ? vm : h.vm_id[0] ? h.vm_id : "Not set");
     /* The device token is a credential, so none of it shows. Pairing stores one
-     * (muse_link_hatch_linked); one typed in here overrides it. */
-    set_text(s_hatch_token, muse_settings_hatch_token_len() ? "Set here" :
-                            muse_link_hatch_linked() ? "Set" : "Not set");
+     * (muse_link_vm_linked); one typed in here overrides it. */
+    if (s_token_bad_us && esp_timer_get_time() - s_token_bad_us < 5000000) {
+        set_text(s_muse_token, "Not saved");   /* the store refused it */
+    } else {
+        s_token_bad_us = 0;
+        set_text(s_muse_token, muse_settings_device_token_len() ? "Set here" :
+                                muse_link_vm_linked() ? "Set" : "Not set");
+    }
     /* None of the SDK token shows (a screenshot ends up in a transcript):
      * whether one is set, its length and the start of its SHA-256 on a second
      * line, as the firmware logs it (main/token_fp.h). Two lines: the value
@@ -1746,10 +1814,10 @@ static void tick_hatch(void)
         snprintf(buf, sizeof(buf), sdk_fp[0] ? "Set, %u chars\n%s" : "Set, %u chars", sdk_len, sdk_fp);
     }
     if (s_sdk_token_bad_us && esp_timer_get_time() - s_sdk_token_bad_us < 5000000) {
-        set_text(s_hatch_sdk_token, "Not a token");
+        set_text(s_muse_sdk_token, "Not a token");
     } else {
         s_sdk_token_bad_us = 0;
-        set_text(s_hatch_sdk_token, sdk ? buf : "Not set");
+        set_text(s_muse_sdk_token, sdk ? buf : "Not set");
     }
 }
 
@@ -1776,11 +1844,7 @@ static void build_ble_page(lv_obj_t *tile)
     /* Reset the Muse app pairing on the device, two taps within 3 s. */
     button(list, "Reset pairing", COLOR_DANGER, on_link_reset, &s_link_reset_lbl);
     button(list, "Forget paired phones", COLOR_DANGER, on_ble_forget, NULL);
-#if CONFIG_MUSE_GADGET_TEST_BUILD
-    note(list, "When on, Muse is visible to phones nearby. Open tools/muse/ble_setup.html in Chrome, connect, and enter the code Muse shows to pair. Once set up, it takes Wi-Fi changes for 10 min after you turn it on.");
-#else
-    note(list, "When on, Muse is visible to phones nearby. Set up Wi-Fi and your Muse account in the Muse app.");
-#endif
+    note(list, "When on, Muse is visible to phones nearby. Set up Wi-Fi and your Muse account in the Muse app, or open tools/muse/ble_setup.html in Chrome, connect, and enter the code Muse shows to pair. Once set up, it takes Wi-Fi and account changes for 10 min after you turn it on.");
 }
 
 static void tick_ble(void)
@@ -1849,8 +1913,20 @@ static void on_photo_sw(lv_event_t *e)
 }
 #endif
 
+/* A drag the slider lost before its release (a card came up, or the list took the touch: PRESS_LOST) saves nothing:
+ * the slider goes back to the saved value, and so does what the drag changed live. */
+static bool drag_lost(lv_event_t *e, lv_obj_t *s, int saved)
+{
+    if (lv_event_get_code(e) != LV_EVENT_PRESS_LOST) {
+        return false;
+    }
+    lv_slider_set_value(s, saved, LV_ANIM_OFF);
+    return true;
+}
+
 static void on_volume(lv_event_t *e)
 {
+    s_vol_live = !drag_lost(e, s_vol_sl, muse_settings_volume()) && lv_event_get_code(e) != LV_EVENT_RELEASED;
     int v = lv_slider_get_value(s_vol_sl);
     set_val(s_vol_val, "%d%%", v);
     if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
@@ -1863,25 +1939,36 @@ static void on_volume(lv_event_t *e)
 
 static void on_gain(lv_event_t *e)
 {
+    bool lost = drag_lost(e, s_gain_sl, muse_settings_mic_gain() / 3);
+    s_gain_live = !lost && lv_event_get_code(e) != LV_EVENT_RELEASED;
     int db = lv_slider_get_value(s_gain_sl) * 3;
     set_val(s_gain_val, "%d dB", db);
     if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
         muse_settings_set_mic_gain(db);
     } else {
-        muse_audio_set_mic_gain(db);
+        muse_audio_set_mic_gain(lost ? muse_audio_mic_gain() : db);   /* lost: the gain in use before the drag */
     }
 }
 
 static void on_bright(lv_event_t *e)
 {
+    bool lost = drag_lost(e, s_bright_sl, muse_settings_brightness());
     int v = lv_slider_get_value(s_bright_sl);
     set_val(s_bright_val, "%d%%", v);
     if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
         muse_settings_set_brightness(v);
     } else {
-        muse_ui_preview_brightness(v);
+        muse_ui_preview_brightness(lost ? -1 : v);   /* lost: the preview ends, the screen's own level as it is */
     }
 }
+
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+static void on_test_buzzer(lv_event_t *e)
+{
+    (void)e;
+    wg1200_buzzer_beep(80);
+}
+#endif
 
 static const char *const TEXT_SIZE_NAMES[MUSE_TEXT_SIZES] = {
     "Extra small", "Small", "Medium", "Large", "Extra large",
@@ -1889,6 +1976,7 @@ static const char *const TEXT_SIZE_NAMES[MUSE_TEXT_SIZES] = {
 
 static void on_text_size(lv_event_t *e)
 {
+    drag_lost(e, s_text_sl, muse_settings_text_size());
     int v = lv_slider_get_value(s_text_sl);
     set_text(s_text_val, TEXT_SIZE_NAMES[v]);
     if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
@@ -1910,6 +1998,13 @@ static void text_size_row(lv_obj_t *list)
 static void build_sound_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    s_sound = page(tile, "Sound", true, &list);
+    s_spk_sw = switch_row(list, "Buzzer", muse_settings_speaker_on(), on_speaker_sw);
+    button(list, "Test buzzer", COLOR_ACCENT, on_test_buzzer, NULL);
+    note(list, "WG1200 uses a piezo/magnetic buzzer (B1 on PCA9535 IO1_5) for UI alerts and has no hardware microphone.");
+    return;
+#endif
     s_sound = page(tile, "Sound", true, &list);
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
@@ -2000,6 +2095,9 @@ static void tick_sound(void)
         lv_slider_set_value(s_vol_sl, muse_settings_volume(), LV_ANIM_OFF);
         set_val(s_vol_val, "%d%%", muse_settings_volume());
     }
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    return;
+#endif
     if (muse_board->epaper) return;
     float db = muse_voice_monitor_db();
     int v = (int)(db + 70.0f);
@@ -2013,6 +2111,115 @@ static void tick_sound(void)
 /* ---------- Display (brightness and the screen timeout) ---------- */
 
 static void tick_sleep(void);
+
+static void tick_rotation(void)
+{
+    if (!s_rot_checks[0]) {
+        return;
+    }
+    for (int i = 0; i < 4; i++) {   /* the turn it runs, which a panel that refused the saved one leaves upright */
+        set_text(s_rot_checks[i], i == muse_ui_rotation() ? LV_SYMBOL_OK : "");
+    }
+}
+
+static void rotation_popup_close(void)
+{
+    if (s_rot_popup) {
+        lv_obj_delete(s_rot_popup);
+        s_rot_popup = s_rot_btn_lbl = NULL;
+    }
+}
+
+/* A touch released on target as LVGL would find it now: nothing touchable (a setup or update card, the sleep cover,
+ * the passcode) came over it during the press. True for an event that isn't a touch's. */
+static bool released_on(lv_obj_t *target)
+{
+    lv_indev_t *indev = lv_indev_active();
+    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) {
+        return true;
+    }
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    lv_obj_t *hit = lv_indev_search_obj(lv_layer_sys(), &p);
+    hit = hit ? hit : lv_indev_search_obj(lv_layer_top(), &p);
+    hit = hit ? hit : lv_indev_search_obj(lv_screen_active(), &p);
+    while (hit && hit != target) {
+        hit = lv_obj_get_parent(hit);
+    }
+    return hit && lv_obj_is_visible(target);
+}
+
+/* Nothing has come over the popup: no card asking for a press or a code, no dark screen, no lock, no phone's video
+ * on the panel. A finger held through one of them still reaches the button when it lifts. */
+static bool rotation_popup_on_show(void)
+{
+#if CONFIG_MUSE_VIDEO
+    if (muse_video_is_open()) {
+        return false;
+    }
+#endif
+    return !muse_ui_card_shown() && !muse_state_asleep() && !muse_passcode_locked();
+}
+
+static void on_rotation_confirm(lv_event_t *e)
+{
+    if (!rotation_popup_on_show() || !released_on(lv_event_get_current_target(e))) {
+        return;
+    }
+    if (muse_settings_set_rotation(s_rot_pending) != ESP_OK) {
+        set_text(s_rot_btn_lbl, "Not saved");   /* a restart now wouldn't apply it */
+        return;
+    }
+    set_text(s_rot_btn_lbl, "Restarting...");
+    muse_settings_ui_restart();
+}
+
+static void on_rotation_cancel(lv_event_t *e)
+{
+    (void)e;
+    rotation_popup_close();
+}
+
+static void on_rotation_choice(lv_event_t *e)
+{
+    int q = (int)(intptr_t)lv_event_get_user_data(e);
+    if (q == muse_ui_rotation() && q == muse_settings_rotation()) {
+        return;   /* (a saved turn the panel refused at boot can be confirmed again) */
+    }
+    s_rot_pending = q;
+    rotation_popup_close();
+    static const char *const PHRASES[] = { "held upright", "turned 90\xc2\xb0 clockwise", "turned upside down",
+                                           "turned 90\xc2\xb0 counterclockwise" };
+    char prompt[128];
+    snprintf(prompt, sizeof(prompt), "Set up the screen for the watch %s? Confirming restarts the watch.", PHRASES[q]);
+    /* A modal over the Display page, freed with it; the dim layer takes every touch outside the card,
+     * and the screen's own overlays (the sleep cover, the passcode) stay above it. */
+    s_rot_popup = lv_obj_create(s_sleep);
+    lv_obj_remove_style_all(s_rot_popup);
+    lv_obj_set_size(s_rot_popup, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_color(s_rot_popup, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_rot_popup, LV_OPA_70, 0);
+    lv_obj_add_flag(s_rot_popup, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_rot_popup, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *box = lv_obj_create(s_rot_popup);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_size(box, s_list_w < 320 ? s_list_w : 320, LV_SIZE_CONTENT);
+    lv_obj_center(box);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_all(box, 16, 0);
+    lv_obj_set_style_pad_row(box, 10, 0);
+    lv_obj_set_style_radius(box, 24, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    muse_theme_set_style_bg_color(box, lv_color_hex(COLOR_CARD), 0);
+    muse_theme_set_style_border_color(box, lv_color_hex(COLOR_ACCENT), 0);
+    lv_obj_set_style_border_width(box, 2, 0);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *msg = note(box, prompt);
+    muse_theme_set_style_text_color(msg, lv_color_hex(COLOR_TEXT), 0);
+    button(box, LV_SYMBOL_REFRESH "  Restart to rotate", COLOR_OK, on_rotation_confirm, &s_rot_btn_lbl);
+    button(box, "Cancel", COLOR_TEXT, on_rotation_cancel, NULL);
+}
 
 static void on_sleep_choice(lv_event_t *e)
 {
@@ -2051,7 +2258,8 @@ static void build_sleep_page(lv_obj_t *tile)
     s_sleep = page(tile, "Display", true, &list);
     s_sleep_shown = -1;
     if (!muse_board->epaper) {
-        s_bright_sl = slider(list, "Brightness", 10, 100, muse_settings_brightness(), &s_bright_val, on_bright);
+        s_bright_sl = slider(list, "Brightness", muse_settings_brightness_min(), 100, muse_settings_brightness(), &s_bright_val,
+                             on_bright);
         set_val(s_bright_val, "%d%%", muse_settings_brightness());
         text_size_row(list);
     }
@@ -2074,6 +2282,14 @@ static void build_sleep_page(lv_obj_t *tile)
                        : "Never keeps a lit screen on while USB is in and the battery is at 90% or more.");
     }
     note(list, "On USB the screen times out as on battery. Tap the screen, press a button or plug in USB to wake.");
+    if (muse_board->set_rotation) {
+        note(list, "Rotation");
+        for (int i = 0; i < 4; i++) {
+            row(list, NULL, ROTATION_NAMES[i], &s_rot_checks[i], on_rotation_choice, (void *)(intptr_t)i);
+            muse_theme_set_style_text_color(s_rot_checks[i], lv_color_hex(COLOR_ACCENT), 0);
+        }
+        tick_rotation();
+    }
 #if CONFIG_MUSE_MOTION_GESTURES
     switch_row(list, "Lift to wake", muse_settings_lift_wake(), on_lift_sw);
     switch_row(list, "Face-down quiet", muse_settings_face_down_quiet(), on_face_quiet_sw);
@@ -2097,6 +2313,7 @@ static const char *sleep_name(int secs)
 
 static void tick_sleep(void)
 {
+    tick_rotation();
     int cur = muse_settings_sleep_s();
     for (int i = 0; i < SLEEP_COUNT; i++) {
         set_text(s_sleep_checks[i], SLEEP_CHOICES[i] == cur ? LV_SYMBOL_OK : "");
@@ -2881,6 +3098,11 @@ static void forget_controls(lv_obj_t *p)
         memset(s_face_rows, 0, sizeof(s_face_rows));
         memset(s_face_checks, 0, sizeof(s_face_checks));
         s_face_avatar_lbl = s_face_size = s_face_size_val = NULL;
+    } else if (p == s_ble) {
+        s_link_reset_lbl = NULL;
+    } else if (p == s_sleep) {
+        memset(s_rot_checks, 0, sizeof(s_rot_checks));
+        s_rot_popup = s_rot_btn_lbl = NULL;
     } else if (p == s_tests) {
         s_tests_vib = s_tests_img = s_tests_img_lbl = s_tests_img_note = NULL;
 #if MUSE_VIB_TESTS
@@ -2892,6 +3114,390 @@ static void forget_controls(lv_obj_t *p)
     }
 }
 
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+/* ---------- Weather (WG1200 BMP390 + SX1262 LoRa) ---------- */
+
+static lv_obj_t *s_wx_indoor_temp, *s_wx_indoor_press, *s_wx_radio_region, *s_wx_radio_stats;
+static lv_obj_t *s_wx_out_model, *s_wx_out_temp, *s_wx_out_wind, *s_wx_out_gust;
+static lv_obj_t *s_wx_out_rain_rate, *s_wx_out_rain_daily, *s_wx_out_solar, *s_wx_out_age;
+
+static void tick_weather(void);
+
+static void on_weather_region_cycle(lv_event_t *e)
+{
+    (void)e;
+    wg1200_weather_state_t st;
+    wg1200_weather_get_state(&st);
+    wg1200_weather_region_t next = (wg1200_weather_region_t)((st.region + 1) % WG1200_REGION_COUNT);
+    wg1200_weather_set_region(next);
+    wg1200_buzzer_beep(30);
+    tick_weather();
+}
+
+static void format_wg1200_telemetry(char *buf, size_t cap)
+{
+    wg1200_weather_state_t st;
+    wg1200_weather_get_state(&st);
+    int n = 0;
+    if (st.outdoor_valid) {
+        n += snprintf(buf + n, cap - (size_t)n,
+                      "%.1fC, %.0f%% RH, ",
+                      (double)st.outdoor_temp_c, (double)st.outdoor_humidity_pct);
+        if (st.bmp390_valid && (size_t)n < cap) {
+            n += snprintf(buf + n, cap - (size_t)n,
+                          "%.0fhPa, ",
+                          (double)st.indoor_pressure_hpa);
+        }
+        if ((size_t)n < cap) {
+            snprintf(buf + n, cap - (size_t)n,
+                     "Wind %.1f/%.1fm/s %udeg, Rain %.1fmm/h (%.1fmm), UV %.1f.",
+                     (double)st.wind_speed_ms, (double)st.wind_gust_ms, (unsigned)st.wind_dir_deg,
+                     (double)st.rain_rate_mm_h, (double)st.rain_daily_mm,
+                     (double)st.uv_index);
+        }
+    } else if (st.bmp390_valid) {
+        snprintf(buf, cap, "%.1fhPa (waiting for outdoor station).",
+                 (double)st.indoor_pressure_hpa);
+    } else {
+        snprintf(buf, cap, "Sensors initializing.");
+    }
+}
+
+/* Sends `prompt` (malloc'd; the turn frees it) from the Muse face. */
+static void send_wg1200_text(char *prompt)
+{
+    wg1200_buzzer_beep(30);
+    show(s_home);
+    muse_ui_show_face();
+    muse_chat_ui_text_turn(prompt);
+}
+
+static void send_wg1200_prompt(const char *instruction)
+{
+    char telemetry[256];
+    format_wg1200_telemetry(telemetry, sizeof(telemetry));
+    size_t len = strlen(telemetry) + strlen(instruction) + 24;
+    char *prompt = malloc(len);
+    if (!prompt) {
+        return;
+    }
+    snprintf(prompt, len, "Weather: %s %s", telemetry, instruction);
+    send_wg1200_text(prompt);
+}
+
+static void on_wx_ask_brief(lv_event_t *e)
+{
+    (void)e;
+    send_wg1200_prompt(
+        "Give a 2-sentence microclimate & forecast brief in chat (no wg1200.notify).");
+}
+
+static void on_wx_ask_skycam(lv_event_t *e)
+{
+    (void)e;
+    send_wg1200_prompt(
+        "Fetch a fresh snapshot from my approved LAN sky camera over the Home Link tunnel "
+        "(use device.discover if needed; if approval is waiting in the Muse app, tell me), "
+        "cross-check the sky with these readings, and draw a 480x480 baseline JPEG via display.draw_file.");
+}
+
+static void on_wx_ask_smarthome(lv_event_t *e)
+{
+    (void)e;
+    send_wg1200_prompt(
+        "Run device.discover to scan the LAN, then advise on found smart-home devices for this weather.");
+}
+
+void muse_settings_ui_trigger_wg1200_weather_card(void)
+{
+    static const char *const k_styles[] = {
+        "Retro 70s CRT TV",
+        "Japanese Ukiyo-e Woodblock",
+        "Studio Ghibli Anime",
+        "NASA Mission Control HUD",
+        "16-bit Pixel Art RPG",
+        "Swiss Bauhaus Poster",
+        "Watercolor Field Journal",
+        "Cyberpunk Neon",
+        "Vintage Nautical Chart",
+        "Isometric 3D Diorama",
+        "1920s Art Deco Poster",
+        "Synthwave Sunset",
+    };
+    uint32_t r = esp_random();
+    const char *style = k_styles[r % (sizeof(k_styles) / sizeof(k_styles[0]))];
+
+    /* Where: the outdoor station's last GPS fix, else the build's fallback. */
+    wg1200_weather_state_t st;
+    wg1200_weather_get_state(&st);
+    char location[80];
+    if (st.gps_valid) {
+        snprintf(location, sizeof(location), "%.4f%c, %.4f%c (station GPS)",
+                 fabs(st.gps_lat), st.gps_lat < 0 ? 'S' : 'N',
+                 fabs(st.gps_lon), st.gps_lon < 0 ? 'W' : 'E');
+    } else {
+        snprintf(location, sizeof(location), "%s (no GPS fix)",
+                 CONFIG_MUSE_WG1200_FORECAST_LOCATION[0] ? CONFIG_MUSE_WG1200_FORECAST_LOCATION
+                                                         : "unknown");
+    }
+
+    char telemetry[256];
+    format_wg1200_telemetry(telemetry, sizeof(telemetry));
+
+    /* The template set over the USB console (card.prompt=…), else the built-in
+     * one: the live readings pick which forecast to trust, and what the user
+     * has told Muse overrides every default but the delivery. */
+    char *tpl = malloc(WG1200_CARD_PROMPT_MAX + 1);
+    if (!tpl) {
+        return;
+    }
+    wg1200_card_prompt_get(tpl, WG1200_CARD_PROMPT_MAX + 1);
+    /* A 1023-char template with each placeholder several times; past that,
+     * expansion truncates. */
+    const size_t cap = 4096;
+    char *prompt = malloc(cap);
+    if (prompt) {
+        size_t len = wg1200_card_prompt_expand(tpl, telemetry, location, style, prompt, cap);
+        ESP_LOGI("wg1200_card", "weather card: \"%s\" style, %u-char prompt", style, (unsigned)len);
+        send_wg1200_text(prompt);
+    }
+    free(tpl);
+}
+
+static void on_wx_ask_drawcard(lv_event_t *e)
+{
+    (void)e;
+    muse_settings_ui_trigger_wg1200_weather_card();
+}
+
+static void build_weather_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_weather = page(tile, "Weather", true, &list);
+    note(list, "Ask Muse (Swipe down on Muse face for Weather Card)");
+    button(list, "Hyperlocal Brief", COLOR_ACCENT, on_wx_ask_brief, NULL);
+    button(list, "Draw Weather Card", COLOR_ACCENT, on_wx_ask_drawcard, NULL);
+    button(list, "Sky Camera Check", COLOR_ACCENT, on_wx_ask_skycam, NULL);
+    button(list, "LAN Smart Home Check", COLOR_ACCENT, on_wx_ask_smarthome, NULL);
+    note(list, "BMP390 Barometer + Outdoor SX1262 LoRa");
+    s_wx_indoor_temp = info_row(list, "Gateway Temp");
+    s_wx_indoor_press = info_row(list, "Barometric Pressure");
+    row(list, LV_SYMBOL_WIFI, "LoRa Region", &s_wx_radio_region, on_weather_region_cycle, NULL);
+    s_wx_radio_stats = info_row(list, "SX1262 RX");
+    s_wx_out_model = info_row(list, "Outdoor Station");
+    s_wx_out_temp = info_row(list, "Outdoor Temp/RH");
+    s_wx_out_wind = info_row(list, "Wind Speed");
+    s_wx_out_gust = info_row(list, "Wind Gust");
+    s_wx_out_rain_rate = info_row(list, "Rain Rate");
+    s_wx_out_rain_daily = info_row(list, "Daily Rain");
+    s_wx_out_solar = info_row(list, "Solar / UV");
+    s_wx_out_age = info_row(list, "Last Packet");
+    note(list, "Tap LoRa Region to cycle EU868 / US915 / AS923. Receives WS1001 and WS1300 stations.");
+}
+
+static void tick_weather(void)
+{
+    wg1200_weather_state_t st;
+    wg1200_weather_get_state(&st);
+    char buf[64];
+
+    if (st.bmp390_valid && !isnan(st.indoor_temp_c)) {
+        snprintf(buf, sizeof(buf), "%.1f C", (double)st.indoor_temp_c);
+        set_text(s_wx_indoor_temp, buf);
+        snprintf(buf, sizeof(buf), "%.1f hPa", (double)st.indoor_pressure_hpa);
+        set_text(s_wx_indoor_press, buf);
+    } else {
+        set_text(s_wx_indoor_temp, st.bmp390_detected ? "Reading..." : "Offline");
+        set_text(s_wx_indoor_press, "-");
+    }
+
+    snprintf(buf, sizeof(buf), "%s (%.3f MHz)",
+             wg1200_weather_region_name(st.region), (double)st.freq_hz / 1e6);
+    set_text(s_wx_radio_region, buf);
+
+    if (!st.sx1262_detected) {
+        set_text(s_wx_radio_stats, "Offline");
+    } else if (st.rx_packets_valid > 0) {
+        snprintf(buf, sizeof(buf), "%lu pkts (%d dBm)",
+                 (unsigned long)st.rx_packets_valid, (int)st.rssi_dbm);
+        set_text(s_wx_radio_stats, buf);
+    } else {
+        set_text(s_wx_radio_stats, "Listening (0 pkts)");
+    }
+
+    if (st.outdoor_valid) {
+        snprintf(buf, sizeof(buf), "%s #%lX%s",
+                 st.station_model[0] ? st.station_model : "WXM",
+                 (unsigned long)st.station_id,
+                 st.battery_low ? " (LOW BAT)" : "");
+        set_text(s_wx_out_model, buf);
+
+        snprintf(buf, sizeof(buf), "%.1f C  /  %.0f%%",
+                 (double)st.outdoor_temp_c, (double)st.outdoor_humidity_pct);
+        set_text(s_wx_out_temp, buf);
+
+        snprintf(buf, sizeof(buf), "%.1f m/s @ %u deg",
+                 (double)st.wind_speed_ms, (unsigned)st.wind_dir_deg);
+        set_text(s_wx_out_wind, buf);
+
+        snprintf(buf, sizeof(buf), "%.1f m/s", (double)st.wind_gust_ms);
+        set_text(s_wx_out_gust, buf);
+
+        snprintf(buf, sizeof(buf), "%.1f mm/h", (double)st.rain_rate_mm_h);
+        set_text(s_wx_out_rain_rate, buf);
+
+        snprintf(buf, sizeof(buf), "%.1f mm", (double)st.rain_daily_mm);
+        set_text(s_wx_out_rain_daily, buf);
+
+        snprintf(buf, sizeof(buf), "%.0f W/m2  UV %.1f",
+                 (double)st.solar_rad_wm2, (double)st.uv_index);
+        set_text(s_wx_out_solar, buf);
+
+        int64_t age_s = (esp_timer_get_time() - st.outdoor_updated_us) / 1000000LL;
+        snprintf(buf, sizeof(buf), "%llds ago", (long long)age_s);
+        set_text(s_wx_out_age, buf);
+    } else {
+        set_text(s_wx_out_model, "Waiting for signal...");
+        set_text(s_wx_out_temp, "-");
+        set_text(s_wx_out_wind, "-");
+        set_text(s_wx_out_gust, "-");
+        set_text(s_wx_out_rain_rate, "-");
+        set_text(s_wx_out_rain_daily, "-");
+        set_text(s_wx_out_solar, "-");
+        set_text(s_wx_out_age, "-");
+    }
+}
+
+/* ---------- WeatherXM Dual-Boot ---------- */
+
+static lv_obj_t *s_wxm_slots_col, *s_wxm_confirm_col;
+static lv_obj_t *s_wxm_running, *s_wxm_factory, *s_wxm_ota0;
+static lv_obj_t *s_wxm_confirm_note, *s_wxm_confirm_btn_lbl;
+static int s_wxm_selected_slot;   /* 0 = none, 1 = factory, 2 = ota_0 */
+
+static lv_obj_t *slot_card(lv_obj_t *list, const char *slot_name, lv_obj_t **desc_out,
+                           lv_event_cb_t cb, void *user)
+{
+    lv_obj_t *c = card(list, true);
+    lv_obj_set_layout(c, LV_LAYOUT_NONE);
+    lv_obj_set_height(c, 68);
+    const int text_w = s_list_w - 32;
+
+    char title[48];
+    snprintf(title, sizeof(title), LV_SYMBOL_POWER "  Boot %s", slot_name);
+    lv_obj_t *t = label(c, &lv_font_montserrat_20, COLOR_TEXT, title);
+    lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 10);
+
+    lv_obj_t *arrow = label(c, &lv_font_montserrat_16, COLOR_ACCENT, LV_SYMBOL_RIGHT);
+    lv_obj_align(arrow, LV_ALIGN_TOP_RIGHT, 0, 12);
+
+    lv_obj_t *d = label(c, &lv_font_montserrat_16, COLOR_DIM, "");
+    single_line(d, text_w);
+    lv_obj_align(d, LV_ALIGN_BOTTOM_LEFT, 0, -10);
+    if (desc_out) {
+        *desc_out = d;
+    }
+    if (cb) {
+        lv_obj_add_event_cb(c, cb, LV_EVENT_CLICKED, user);
+    }
+    return c;
+}
+
+static void on_select_boot_slot(lv_event_t *e)
+{
+    int slot = (int)(intptr_t)lv_event_get_user_data(e);
+    wxm_boot_info_t info;
+    wxm_boot_get_info(&info);
+
+    const esp_partition_t *part = (slot == 1) ? info.factory_part : info.ota0_part;
+    const char *proj = (slot == 1) ? info.factory_project : info.ota0_project;
+    const char *ver = (slot == 1) ? info.factory_version : info.ota0_version;
+    if (!part) {
+        return;
+    }
+
+    s_wxm_selected_slot = slot;
+    wg1200_buzzer_beep(30);
+
+    char prompt[128];
+    snprintf(prompt, sizeof(prompt), "Reboot into %s (%s %s)?",
+             part->label, proj, ver);
+    set_text(s_wxm_confirm_note, prompt);
+    set_text(s_wxm_confirm_btn_lbl, LV_SYMBOL_POWER "  Confirm Reboot");
+
+    lv_obj_add_flag(s_wxm_slots_col, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_wxm_confirm_col, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void on_confirm_boot_slot(lv_event_t *e)
+{
+    (void)e;
+    wxm_boot_info_t info;
+    wxm_boot_get_info(&info);
+    const esp_partition_t *target = (s_wxm_selected_slot == 1) ? info.factory_part :
+                                    (s_wxm_selected_slot == 2) ? info.ota0_part : NULL;
+    if (!target) {
+        return;
+    }
+    set_text(s_wxm_confirm_btn_lbl, "Rebooting...");
+    wg1200_buzzer_beep(120);
+    wxm_boot_to_partition(target);
+}
+
+static void on_cancel_boot_slot(lv_event_t *e)
+{
+    (void)e;
+    s_wxm_selected_slot = 0;
+    wg1200_buzzer_beep(20);
+    lv_obj_add_flag(s_wxm_confirm_col, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_wxm_slots_col, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void build_weatherxm_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_weatherxm = page(tile, "WeatherXM", true, &list);
+    s_wxm_selected_slot = 0;
+
+    s_wxm_slots_col = column(list);
+    note(s_wxm_slots_col, "Tap any firmware slot below to boot from it.");
+    s_wxm_running = info_row(s_wxm_slots_col, "Active (ota_1)");
+    slot_card(s_wxm_slots_col, "factory", &s_wxm_factory, on_select_boot_slot, (void *)(intptr_t)1);
+    slot_card(s_wxm_slots_col, "ota_0", &s_wxm_ota0, on_select_boot_slot, (void *)(intptr_t)2);
+    note(s_wxm_slots_col, "WeatherXM keys, NVS & SPIFFS are untouched. Hold top button 10s anytime for WeatherXM.");
+
+    s_wxm_confirm_col = column(list);
+    lv_obj_add_flag(s_wxm_confirm_col, LV_OBJ_FLAG_HIDDEN);
+    s_wxm_confirm_note = note(s_wxm_confirm_col, "");
+    button(s_wxm_confirm_col, LV_SYMBOL_POWER "  Confirm Reboot", COLOR_OK,
+           on_confirm_boot_slot, &s_wxm_confirm_btn_lbl);
+    button(s_wxm_confirm_col, "Cancel", COLOR_TEXT, on_cancel_boot_slot, NULL);
+}
+
+static void tick_weatherxm(void)
+{
+    wxm_boot_info_t info;
+    wxm_boot_get_info(&info);
+    char buf[96];
+    set_text(s_wxm_running, "muse-gadget");
+
+    if (info.factory_part) {
+        snprintf(buf, sizeof(buf), "%s  %s", info.factory_project, info.factory_version);
+        set_text(s_wxm_factory, buf);
+    } else {
+        set_text(s_wxm_factory, "Empty");
+    }
+
+    if (info.ota0_part) {
+        snprintf(buf, sizeof(buf), "%s  %s", info.ota0_project, info.ota0_version);
+        set_text(s_wxm_ota0, buf);
+    } else {
+        set_text(s_wxm_ota0, "Empty");
+    }
+}
+#endif
+
+/* ---------- Home ---------- */
 /* ---------- Developer > Tests ---------- */
 
 /* Ask Muse for an image: the request goes from the gadget's own session;
@@ -3025,7 +3631,7 @@ static void on_about_fw(lv_event_t *e)
 /* ---------- Home: the v1.0 menu ---------- */
 
 static const page_t WIFI = { &s_wifi, build_wifi_page, NULL };
-static const page_t HATCH = { &s_hatch, build_hatch_page, NULL };
+static const page_t MUSE = { &s_muse, build_muse_page, NULL };
 static const page_t BLE = { &s_ble, build_ble_page, NULL };
 static const page_t SOUND = { &s_sound, build_sound_page, NULL };
 static const page_t SLEEP = { &s_sleep, build_sleep_page, NULL };
@@ -3033,6 +3639,10 @@ static const page_t FACE = { &s_facep, build_face_page, NULL };
 static const page_t BATTERY = { &s_battery, build_battery_page, NULL };
 static const page_t TALK = { &s_talk, build_talk_page, NULL };
 static const page_t ABOUT = { &s_aboutp, build_about_page, NULL };
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+static const page_t WEATHER = { &s_weather, build_weather_page, NULL };
+static const page_t WEATHERXM = { &s_weatherxm, build_weatherxm_page, NULL };
+#endif
 
 #if CONFIG_MUSE_VIDEO
 /* Phone camera: the video view, which asks the phone for a stream. */
@@ -3080,6 +3690,10 @@ static void build_home(lv_obj_t *tile)
 {
     lv_obj_t *list;
     s_home = page(tile, "Settings", false, &list);
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    row(list, LV_SYMBOL_EYE_OPEN, "Weather", &s_home_weather, on_nav, (void *)&WEATHER);
+    row(list, LV_SYMBOL_POWER, "WeatherXM", &s_home_weatherxm, on_nav, (void *)&WEATHERXM);
+#endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     if (muse_call_supported()) {
         icon_row(list, MUSE_ICON_CALL, "Live call", &s_home_call, on_call, NULL);
@@ -3117,7 +3731,7 @@ static void build_home(lv_obj_t *tile)
         icon_row(list, MUSE_ICON_WIFI, "Wi-Fi", &s_home_wifi, on_nav, (void *)&WIFI);
     }
 #endif
-    icon_row(list, MUSE_ICON_HOME, "Muse", &s_home_hatch, on_nav, (void *)&HATCH);
+    icon_row(list, MUSE_ICON_HOME, "Muse", &s_home_muse, on_nav, (void *)&MUSE);
 #if CONFIG_MUSE_APP_VIEW
     switch_row(list, "Run apps", muse_settings_apps_on(), on_apps_sw);
     if (muse_settings_apps_on()) {
@@ -3159,9 +3773,9 @@ static void tick_home(void)
         set_text(s_home_wifi, w.state == MUSE_WIFI_CONNECTED ? w.ssid : WIFI_VALUES[w.state]);
     }
 
-    muse_hatch_status_t h;
-    muse_hatch_status(&h);
-    set_text(s_home_hatch, muse_hatch_state_name(h.state));
+    muse_chat_status_t h;
+    muse_chat_status(&h);
+    set_text(s_home_muse, muse_chat_state_name(h.state));
 
     muse_ble_status_t b;
     muse_ble_status(&b);
@@ -3171,7 +3785,11 @@ static void tick_home(void)
     if (!s_home_sound) {
         /* screen_only(): no Sound row */
     } else if (!muse_board->audio_init) {
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        set_text(s_home_sound, muse_settings_speaker_on() ? "Buzzer on" : "Muted");
+#else
         set_text(s_home_sound, muse_board->mic_init ? "Mic only" : "No audio");
+#endif
     } else if (muse_settings_speaker_on()) {
         set_val(s_home_sound, "%d%%", muse_settings_volume());
     } else {
@@ -3215,6 +3833,23 @@ static void tick_home(void)
         set_text(s_home_camera, muse_video_has_client() ? "Ready" : "No phone");
     }
 #endif
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    wg1200_weather_state_t st;
+    wg1200_weather_get_state(&st);
+    if (st.outdoor_valid) {
+        snprintf(buf, sizeof(buf), "%.1fC / %.0f%%",
+                 (double)st.outdoor_temp_c, (double)st.outdoor_humidity_pct);
+        set_text(s_home_weather, buf);
+    } else if (st.bmp390_valid && !isnan(st.indoor_temp_c)) {
+        snprintf(buf, sizeof(buf), "%.1fC %.0fhPa",
+                 (double)st.indoor_temp_c, (double)st.indoor_pressure_hpa);
+        set_text(s_home_weather, buf);
+    } else {
+        set_text(s_home_weather, st.sx1262_detected ? "Listening" : "Init");
+    }
+    set_text(s_home_weatherxm, "Dual-Boot");
+#endif
+
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     if (s_home_call) {
         int call_s;
@@ -3351,8 +3986,8 @@ void muse_settings_ui_tick(bool visible)
         tick_proxy();
     } else if (s_current == s_wifi) {
         tick_wifi();
-    } else if (s_current == s_hatch) {
-        tick_hatch();
+    } else if (s_current == s_muse) {
+        tick_muse();
     } else if (s_current == s_ble) {
         tick_ble();
     } else if (s_current == s_sound) {
@@ -3380,6 +4015,13 @@ void muse_settings_ui_tick(bool visible)
         tick_vib();
 #endif
     }
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    else if (s_current == s_weather) {
+        tick_weather();
+    } else if (s_current == s_weatherxm) {
+        tick_weatherxm();
+    }
+#endif
 }
 
 void muse_settings_ui_open(const char *name)
@@ -3389,7 +4031,7 @@ void muse_settings_ui_open(const char *name)
         const page_t *page;
     } pages[] = {
         { "sound", &SOUND }, { "display", &SLEEP }, { "talk", &TALK }, { "battery", &BATTERY },
-        { "bluetooth", &BLE }, { "wifi", &WIFI }, { "muse", &HATCH }, { "about", &ABOUT }, { "developer", &DEV },
+        { "bluetooth", &BLE }, { "wifi", &WIFI }, { "muse", &MUSE }, { "about", &ABOUT }, { "developer", &DEV },
         { "passcode", &PASS }, { "watchface", &FACE },
 #if CONFIG_MUSE_UI_THEME
         { "appearance", &APPEARANCE },
@@ -3442,7 +4084,13 @@ void muse_settings_ui_go_home(void)
  * (the bench's tap=set.<name>, the simulator's press=<name>). */
 static lv_obj_t *named(const char *what)
 {
+    if (!strncmp(what, "rot.", 4)) {   /* Display > Rotation: its rows rot.0-rot.3, and the popup's rot.confirm */
+        if (!strcmp(what + 4, "confirm")) return s_rot_btn_lbl ? lv_obj_get_parent(s_rot_btn_lbl) : NULL;
+        int i = what[4] - '0';
+        return i >= 0 && i < 4 && !what[5] && s_rot_checks[i] ? row_card(s_rot_checks[i]) : NULL;
+    }
     if (!strcmp(what, "back")) return s_current ? lv_obj_get_user_data(s_current) : NULL;   /* the title's chevron */
+    if (!strcmp(what, "link.reset")) return s_link_reset_lbl ? lv_obj_get_parent(s_link_reset_lbl) : NULL;
     if (!strcmp(what, "about.fw")) return s_about_fw ? lv_obj_get_parent(s_about_fw) : NULL;
     if (!strcmp(what, "developer")) return s_home_dev;
     if (!strcmp(what, "dev.switch")) return s_dev_sw;
@@ -3524,13 +4172,39 @@ bool muse_settings_ui_in_subpage(void)
     return s_current != s_home;
 }
 
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+void muse_settings_ui_open_wg1200_page(const char *name)
+{
+    if (!s_tile || !s_home) return;
+    muse_board->display_lock(-1);
+    lv_obj_t *tv = lv_obj_get_parent(s_tile);
+    if (tv) {
+        lv_tileview_set_tile(tv, s_tile, LV_ANIM_OFF);
+    }
+    if (s_current != s_home) {
+        show(s_home);
+    }
+    const page_t *target = NULL;
+    if (name && strcmp(name, "weather") == 0) {
+        target = &WEATHER;
+    } else if (name && strcmp(name, "weatherxm") == 0) {
+        target = &WEATHERXM;
+    }
+    if (target) {
+        open_page(target);
+    }
+    muse_settings_ui_tick(true);
+    muse_board->display_unlock();
+}
+#endif
+
 const char *muse_settings_ui_page_name(void)
 {
     const struct {
         lv_obj_t *page;
         const char *name;
     } names[] = {
-        { s_home, "home" }, { s_wifi, "wifi" }, { s_hatch, "muse" }, { s_ble, "bluetooth" },
+        { s_home, "home" }, { s_wifi, "wifi" }, { s_muse, "muse" }, { s_ble, "bluetooth" },
         { s_sound, "sound" }, { s_sleep, "sleep" }, { s_battery, "battery" }, { s_power, "power" },
         { s_text, "text" }, { s_talk, "talk" }, { s_aboutp, "about" }, { s_dev, "developer" },
         { s_tests, "tests" }, { s_vib, "vibration" }, { s_passp, "passcode" }, { s_pass_lockp, "passcode_lock" },
@@ -3540,6 +4214,9 @@ const char *muse_settings_ui_page_name(void)
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
         { s_avatar, "avatar" },
+#endif
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        { s_weather, "weather" }, { s_weatherxm, "weatherxm" },
 #endif
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {

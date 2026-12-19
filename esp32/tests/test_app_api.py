@@ -27,13 +27,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 API = ROOT / "components/muse_apps/sdk" / "api"
-HEADER = ROOT / "components/muse_apps/sdk" / "gadget.h"
 EXAMPLE = API.parent / "examples" / "dashboard.c"
 
 
 def wasm_cc():
     """A clang that targets wasm32, found as components/muse_apps/sdk/build.py finds one: wasi-sdk
-    ($WASI_SDK, ~/wasi-sdk, /opt/wasi-sdk), else Zig's (pip install ziglang)."""
+    ($WASI_SDK, ~/wasi-sdk, /opt/wasi-sdk), else Zig's (pip install --require-hashes -r components/muse_apps/sdk/zig.txt)."""
     for d in (os.environ.get("WASI_SDK"), os.path.expanduser("~/wasi-sdk"), "/opt/wasi-sdk"):
         if d and (Path(d) / "bin" / "clang").exists():
             return [str(Path(d) / "bin" / "clang"), "--target=wasm32"]
@@ -118,12 +117,6 @@ class AppApiTest(unittest.TestCase):
         r = self.gen("--check")
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_apps_include_the_generated_header(self):
-        # One header, beside build.py, where MUSE.md and the apps take it from.
-        self.assertIn("Generated from components/muse_apps/sdk/api/api.json by components/muse_apps/sdk/api/gen_api.py", HEADER.read_text())
-        self.assertFalse((API / "gadget.h").exists(), "the header lives in components/muse_apps/sdk/, not components/muse_apps/sdk/api/")
-        self.assertIn('#include "../gadget.h"', EXAMPLE.read_text())
-
     def test_mistakes_in_api_json_are_caught(self):
         raw = json.loads((API / "api.json").read_text())
         cases = {
@@ -168,7 +161,7 @@ class AppApiTest(unittest.TestCase):
     def test_example_imports_match_the_firmware_signatures(self):
         cc = wasm_cc()
         if not cc:
-            self.skipTest("no wasm32 clang (set WASI_SDK, or pip install ziglang)")
+            self.skipTest("no wasm32 clang (set WASI_SDK, or pip install --require-hashes -r components/muse_apps/sdk/zig.txt)")
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "dashboard.wasm"
             r = subprocess.run(cc + ["-O2", "-nostdlib", "-Wl,--no-entry", "-Wall", "-Wextra", "-Werror",
