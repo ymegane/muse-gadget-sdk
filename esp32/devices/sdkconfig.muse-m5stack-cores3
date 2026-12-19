@@ -120,9 +120,11 @@ CONFIG_LITTLEFS_MALLOC_STRATEGY_SPIRAM=y
 # Allocations above 512 bytes without explicit caps go to PSRAM instead, and
 # Wi-Fi keeps fewer resident RX buffers (the dynamic ones grow on demand; the
 # RX block-ack window may be at most twice the static count), as on the AI
-# Passport profile.
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=5
+# Passport profile. After the 2026-12 upstream sync internal RAM settled at
+# 46 KB once connected, so allocations above 256 bytes go to PSRAM and one
+# more static RX buffer (about 1.6 KB) became dynamic.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
 CONFIG_ESP_WIFI_RX_BA_WIN=6
 
 # The XIP image takes about 3.8 MB of the 8 MB PSRAM, and after Link and the
