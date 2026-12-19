@@ -34,7 +34,7 @@ FOREVER_TASKS = {
     "main/muse_glue.c": ["keeper_task"],
     "main/tunnel_netif.c": ["tx_task"],
     "components/muse_gadget_ble/mg_ble.c": ["player"],
-    "main/pixel_avatar.c": ["worker"],   # the pixel pack's worker in avatar-sync builds
+    "main/pixel_avatar.c": ["worker"],   # CONFIG_MUSE_PIXEL_WORKER_PSRAM_STACK
 }
 # Tasks that map flash (or may: the console), so their stacks stay internal:
 # mapping freezes the cache, and a PSRAM stack asserts

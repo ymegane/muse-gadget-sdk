@@ -68,6 +68,20 @@ menu "Muse"
             Without avatar sync, the avatar face's stored picture is the
             pack's source and the Watch face's Pixel choice shows the pack.
 
+    config MUSE_PIXEL_WORKER_PSRAM_STACK
+        bool "Pixel pack worker's stack in PSRAM (avatar-sync builds)"
+        depends on MUSE_PIXEL_AVATAR && MUSE_AVATAR_SYNC && FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        depends on SPI_FLASH_AUTO_SUSPEND || (SPIRAM_FETCH_INSTRUCTIONS && SPIRAM_RODATA)
+        default y if MUSE_STACKS_IN_PSRAM
+        default n
+        help
+            With avatar sync the pixel worker never ends and its 6 KB stack
+            is internal. This puts it in PSRAM (internal if PSRAM is out),
+            for boards whose avatar sync needs every internal KB. Safe for
+            the same reason as MUSE_STACKS_IN_PSRAM: the worker writes
+            LittleFS and NVS but never maps flash, and the cache stays on
+            during flash writes with these dependencies.
+
     config MUSE_AVATAR_ANIMATIONS
         bool "Experimental phone-avatar clip playback"
         depends on MUSE_AVATAR_SYNC && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S31 || IDF_TARGET_ESP32P4)
