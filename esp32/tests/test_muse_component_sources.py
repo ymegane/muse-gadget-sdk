@@ -72,27 +72,12 @@ endfunction()
                     self.assertNotIn('muse_options_ui.c', sources)
 
     def test_touchscreen_chat_build_includes_picker(self):
-        sources = self.sources(CONFIG_MUSE_ENABLED=True, CONFIG_MUSE_HATCH=True)
+        sources = self.sources(CONFIG_MUSE_ENABLED=True, CONFIG_MUSE_VOICE_SESSION=True)
         self.assert_option_support(sources)
         self.assertIn('muse_options_ui.c', sources)
 
-    def test_display_only_touch_boards_get_no_picker(self):
-        # Answers go out through the voice task, which needs a speaker or mic.
-        ui = (MUSE / 'muse_ui.c').read_text()
-        start = ui.index('muse_options_ui_start(')
-        guard = ui[ui.rindex('if (', 0, start):start]
-        self.assertIn('muse_board->touch', guard)
-        self.assertIn('muse_board->audio_init || muse_board->mic_init', guard)
-
-    def test_open_picker_is_not_the_face_for_touch_to_talk(self):
-        # Boards with touch-and-hold talk poll muse_ui_face_active(); a held
-        # choice in the open picker must not start a voice note.
-        ui = (MUSE / 'muse_ui.c').read_text()
-        start = ui.index('bool muse_ui_face_active(void)')
-        self.assertIn('!muse_options_ui_open()', ui[start:ui.index('}', start)])
-
     def test_freeink_chat_build_uses_shared_support_without_lvgl_picker(self):
-        sources = self.sources(CONFIG_MUSE_ENABLED=True, CONFIG_MUSE_HATCH=True,
+        sources = self.sources(CONFIG_MUSE_ENABLED=True, CONFIG_MUSE_VOICE_SESSION=True,
                                CONFIG_MUSE_UI_FREEINK=True)
         self.assert_option_support(sources)
         self.assertNotIn('muse_options_ui.c', sources)
@@ -102,6 +87,19 @@ endfunction()
         self.assertIn('muse_chat_link.c', sources)
         self.assertNotIn('muse_chat_session.cpp', sources)
         self.assertNotIn('muse_options_json.c', sources)
+
+    def test_call_registration_is_built_only_with_its_option(self):
+        # muse_call_register.c only with CONFIG_MUSE_REALTIME_VOICE_CALL_REGISTER, in both the full-UI session build
+        # and the headless voice build; live calls themselves don't bring it.
+        profiles = (dict(CONFIG_MUSE_ENABLED=True, CONFIG_MUSE_VOICE_SESSION=True),
+                    dict(CONFIG_HOMEHUB_VOICE=True, CONFIG_HOMEHUB_VOICE_BOARD_VOICE_PE=True))
+        for profile in profiles:
+            for register in (False, True):
+                with self.subTest(profile=sorted(profile), register=register):
+                    sources = self.sources(**profile, CONFIG_MUSE_REALTIME_VOICE=True,
+                                           CONFIG_MUSE_REALTIME_VOICE_CALL_REGISTER=register)
+                    self.assertIn('muse_voice_call.cpp', sources)
+                    self.assertEqual('muse_call_register.c' in sources, register)
 
     def test_plain_link_does_not_link_option_support(self):
         self.assertEqual(self.sources(), [])

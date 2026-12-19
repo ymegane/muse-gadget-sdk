@@ -63,6 +63,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch_cst9220.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_lv_adapter.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -71,6 +72,7 @@
 #include "muse_audio.h"
 #include "muse_audio_dma.h"
 #include "muse_board.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_settings.h"
 #include "muse_lcd_bands.h"
 #include "muse_mem.h"
@@ -214,8 +216,22 @@ static bool safe_key(void)
     return gpio_get_level(AI_GPIO) == 0;
 }
 
+/* The speaker amp off, and held off, through a restart. Vibe Mode never sets
+ * up the codec, so an amp left enabled by Muse (a live call keeps audio
+ * running) amplifies the unclocked ES8311's output: loud, stuttering static
+ * while an ESP-Iris install restarts the board into Vibe Mode. The pad hold
+ * survives the software reset; init() releases it before audio_init(). */
+static void amp_off_for_restart(void)
+{
+    gpio_set_level(SPK_PA, 0);
+    gpio_pulldown_en(SPK_PA);
+    gpio_hold_en(SPK_PA);
+}
+
 static esp_err_t init(void)
 {
+    gpio_hold_dis(SPK_PA);   /* from amp_off_for_restart(), before audio_init() */
+    esp_register_shutdown_handler(amp_off_for_restart);
     /* ESP-Iris on the USB-C port, so Vibe Mode can install the next build
      * (components_mosaico/, in builds with Espressif's esp-mosaico-utils). */
     iris_start();
@@ -339,7 +355,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
     tp_io_cfg.transaction_timeout_ms = 100;   /* 0 waits forever, under the LVGL lock */
     if (esp_lcd_new_panel_io_i2c(s_i2c, &tp_io_cfg, &tp_io) == ESP_OK &&
         esp_lcd_touch_new_i2c_cst9220(tp_io, &tp_cfg, &s_tp) == ESP_OK) {
-        const esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+        esp_lv_adapter_touch_config_t touch_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+        touch_cfg.callbacks.custom_touch_read = muse_lcd_touch_read;   /* a failed read is no lift */
         *touch = esp_lv_adapter_register_touch(&touch_cfg);
     } else {
         ESP_LOGW(TAG, "touch controller not answering: no touch");
@@ -458,7 +475,8 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 /* AI is talk, BOOT is aux. */
 static unsigned poll_buttons(void)
 {
-    return muse_gpio_button_poll(&s_ai) | muse_gpio_button_poll(&s_boot) << 2;
+    unsigned ai = muse_input_press_seen_for(muse_gpio_button_poll(&s_ai));   /* each key's press its own */
+    return ai | muse_input_press_seen_for(muse_gpio_button_poll(&s_boot) << 2);
 }
 
 static void wait_buttons(int timeout_ms)

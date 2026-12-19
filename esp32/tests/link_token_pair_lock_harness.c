@@ -82,6 +82,7 @@ static int give_lock(pthread_mutex_t *m) {
 #define TAG "app"
 #define TOKEN_BUF_BYTES 2048   /* app.c's */
 #define ESP_LOGW(tag, ...) ((void)0)
+#define ESP_LOGE(tag, ...) ((void)0)
 #define CONFIG_MUSE_GADGET_BLE_AUDIO 1
 /* app.c calls it under its auth lock; the harness writers hold none. */
 static atomic_int s_fresh;
@@ -119,8 +120,10 @@ void nvs_close(nvs_handle_t h) { (void)h; }
 esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
 const char *esp_err_to_name(esp_err_t e) { return e ? "ESP_FAIL" : "ESP_OK"; }
 
+static const char *s_fail_read;   /* reading this key fails: it's there, but can't be read */
 esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) {
     (void)h;
+    if (s_fail_read && !strcmp(key, s_fail_read)) return ESP_FAIL;
     pthread_mutex_lock(&s_nvs_guard);
     entry_t *e = find(key);
     esp_err_t r = ESP_ERR_NVS_NOT_FOUND;
@@ -188,6 +191,17 @@ static int fake_gettimeofday(struct timeval *tv, void *tz) {
 
 /* ---- app.c's code under test ---------------------------------------------- */
 
+/* app.h's device-session binding, which app_gadget_read_session_setup() reads
+ * with the pair (config_get_device_key_text()). */
+typedef struct {
+    char device_key[48];
+    char key_id[28];
+    char vm_id[65];
+    char vm_kind[4];
+} app_session_binding_t;
+#ifndef mbedtls_platform_zeroize
+#define mbedtls_platform_zeroize(p, n) memset((p), 0, (n))
+#endif
 #include "token_pair_lock.inc"
 
 static pthread_mutex_t s_lock_storage = PTHREAD_MUTEX_INITIALIZER;
@@ -362,6 +376,31 @@ int main(void) {
           && !strcmp(ref, "r-phone"), "the newer pair stays");
     CHECK(refresh_token_unchanged_locked("r-phone") && !refresh_token_unchanged_locked("r-z")
           && !refresh_token_unchanged_locked(NULL), "the comparison");
+    /* The device session's setup: the pair with the id it's for; one stored that can't be read hands nothing over
+     * (never sealed under another id, the empty one included), and none stored hands it over with none. */
+    char node[80], hex[80];
+    app_session_binding_t b;
+    CHECK(config_set_str("node_id", "homelink-0a1b2c"), "seed");
+    CHECK(app_gadget_read_session_setup(node, sizeof(node), acc, sizeof(acc), ref, sizeof(ref), &exp_at, hex,
+                                        sizeof(hex), &b) && !strcmp(node, "homelink-0a1b2c") && !strcmp(acc, "a-phone"),
+          "the setup with its id");
+    s_fail_read = "node_id";
+    CHECK(!app_gadget_read_session_setup(node, sizeof(node), acc, sizeof(acc), ref, sizeof(ref), &exp_at, hex,
+                                         sizeof(hex), &b) && !node[0] && !acc[0] && !ref[0],
+          "handed over with its id unreadable");
+    s_fail_read = NULL;
+    CHECK(config_erase_key("node_id"), "fixture");
+    CHECK(app_gadget_read_session_setup(node, sizeof(node), acc, sizeof(acc), ref, sizeof(ref), &exp_at, hex,
+                                        sizeof(hex), &b) && !node[0] && !strcmp(acc, "a-phone"),
+          "none stored: handed over with none (mg_glue.c decides)");
+    /* A held setup (its marker unreadable: config_hold_setup()) takes no pair from the device session: storing one
+     * would make the withheld pair readable before the next boot decides. */
+    config_hold_setup();
+    CHECK(!app_gadget_store_session_tokens("a-held", "r-held", 0), "a pair stored on a held setup");
+    CHECK(config_credentials_withheld(), "a held setup's tokens made readable");
+    CHECK(config_resume_owner_reset(), "the next boot");
+    CHECK(app_gadget_read_token_pair(acc, sizeof(acc), ref, sizeof(ref), &exp_at) && !strcmp(acc, "a-phone"),
+          "the stored pair changed on a held setup");
     printf("PASS token pair lock\n");
     return 0;
 }

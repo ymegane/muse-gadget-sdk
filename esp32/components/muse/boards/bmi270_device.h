@@ -16,8 +16,8 @@
 #pragma once
 
 /*
- * A Bosch BMI270 on a board's I2C bus, as the well-known devices accel, gyro
- * and steps (components/capabilities_registry, components/muse_apps/sdk/api/api.json). One per gadget.
+ * A Bosch BMI270 on a board's I2C bus, as the well-known devices accel, gyro,
+ * steps and orientation (components/capabilities_registry, components/muse_apps/sdk/api/api.json). One per gadget.
  */
 
 #include <stdbool.h>
@@ -46,6 +46,10 @@ typedef struct {
  * False, with a log line, if there's no BMI270 there; boot carries on.
  */
 bool bmi270_device_register(const bmi270_device_cfg_t *cfg);
+
+/* A new screen frame, in the config's terms, for a board that turns its
+ * screen at boot: before an app opens a device. False on a bad map. */
+bool bmi270_device_set_frame(const uint8_t axis[3], const int8_t sign[3]);
 
 #ifdef __cplusplus
 }

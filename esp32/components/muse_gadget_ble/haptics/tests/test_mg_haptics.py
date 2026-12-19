@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The haptics core (haptics/mg_haptics.c) against its reference
-(haptics/haptics_ref.py) and protocol/test-vectors/mg-haptic-v1.json: every
-scenario replayed through the C core, built with ASan and UBSan, must give the
-vectors' trace byte for byte. A board's vendored copy runs the same test:
+"""The haptics core (haptics/mg_haptics.c) against its vectors,
+protocols/test-vectors/mg-haptic-v1.json (and its reference, haptics_ref.py,
+where the tree has it): every scenario replayed through the C core, built with
+ASan and UBSan (HOST_SANITIZERS picks others; empty, none), must give the
+vectors' trace byte for byte. The defaults are
+this SDK's paths; another copy of the core passes its own:
 
     python3 haptics/tests/test_mg_haptics.py [CORE_DIR [MGCOMMANDS_H [VECTORS]]]
 """
@@ -28,10 +30,11 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
 CORE = os.path.dirname(HERE)
-MGC = os.path.join(REPO, 'protocol', 'mgcommands.h')
-VECTORS = os.path.join(REPO, 'protocol', 'test-vectors', 'mg-haptic-v1.json')
+REPO = os.path.abspath(os.path.join(CORE, '..', '..', '..', '..'))   # from esp32/components/muse_gadget_ble/haptics
+MGC = os.path.join(REPO, 'protocols', 'mgcommands.h')
+VECTORS = os.path.join(REPO, 'protocols', 'test-vectors', 'mg-haptic-v1.json')
+SANITIZERS = os.environ.get('HOST_SANITIZERS', 'address,undefined')   # as the SDK's host tests; empty: none
 
 HARNESS = r'''
 #include <stdio.h>
@@ -203,7 +206,7 @@ class Core(unittest.TestCase):
         with open(os.path.join(d, 'h.c'), 'w') as f:
             f.write(HARNESS)
         cmd = ['cc', '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pedantic',
-               '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+               *(['-fsanitize=' + SANITIZERS, '-fno-sanitize-recover=all'] if SANITIZERS else []),
                '-DMGH_MGCOMMANDS_H="%s"' % cls.mgc, '-I', cls.core,
                os.path.join(d, 'h.c'), os.path.join(cls.core, 'mg_haptics.c'), '-o', os.path.join(d, 'h')]
         subprocess.run(cmd, check=True, capture_output=True, text=True)

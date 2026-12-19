@@ -35,6 +35,19 @@ typedef enum {
     LED_STATE_WS_DISCONNECTED,
     LED_STATE_UNPAIRED,
     LED_STATE_ERROR,
+    // Device-key session failures (none erases the key; the device keeps retrying).
+    // The VM does not know the key (close 4404) or revoked it (4410): re-pair.
+    LED_STATE_DEVICE_RELINK_NEEDED,
+    // The VM's device store is locked until the owner unlocks it (4423).
+    LED_STATE_DEVICE_WAITING_UNLOCK,
+    // The VM refused the device session (4403).
+    LED_STATE_DEVICE_REJECTED,
+    // The VM's auth service is unavailable (4503).
+    LED_STATE_DEVICE_AUTH_UNAVAILABLE,
+    // The VM could not prove it holds the device key.
+    LED_STATE_VM_PROOF_MISMATCH,
+    // The VM's attestation did not verify.
+    LED_STATE_ATTESTATION_FAILED,
 } led_state_t;
 
 bool led_status_init(void);
@@ -62,8 +75,15 @@ bool led_status_display_round(void);
 bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels);
 // The image is complete: e-paper refreshes now, and returns once it has
 // (a second or two in black and white, about 30 s in six colours). LCDs have
-// shown each draw already.
-void led_status_draw_done(void);
+// shown each draw already. False when the screen couldn't show it (a failed
+// e-paper refresh).
+bool led_status_draw_done(void);
+
+#if CONFIG_HOMEHUB_LED_BACKEND_OLIGHKER_AIO_01_EPD420_4C
+// Commit a decoded image or discard its staged pixels on fetch failure.
+bool epd420_begin_image(void);
+bool epd420_finish_image(bool decoded);
+#endif
 // Clear the image and bring back the animation and title.
 void led_status_show_animation(void);
 
@@ -86,6 +106,12 @@ void led_status_set_level(float level);
 // Show the speaker volume (0 to 100) on the ring for a moment, over whatever
 // it shows.
 void led_status_show_volume(int percent);
+// Show for a moment that the wake word was turned on (the whole ring blue)
+// or off (one blue LED at the top), over whatever the ring shows.
+void led_status_show_wake_word(bool on);
+// Whether the board is listening for "Hey Muse" now: while it is, a
+// connected ring shows a faint blue instead of going dark.
+void led_status_set_wake_listening(bool on);
 
 // The bench switch is on for the connected central (bench.out=1, the
 // USB console's or the Nordic UART's): while on, screenless boards' "Bench"

@@ -25,6 +25,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_private/esp_clk.h"
+#include "mbedtls/platform_util.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -53,7 +54,7 @@ static char s_this_boot[96] = "not armed this boot";
 static void restart_now(void *arg)
 {
     (void)arg;
-    muse_restart(MUSE_RESTART_CONSOLE);
+    muse_restart_soon(MUSE_RESTART_CONSOLE);   /* the esp_timer task: too small a stack for the restart */
 }
 
 void muse_f2_arm(int restart_s)
@@ -156,7 +157,7 @@ static void nvs_walk(int *entries, int *errors)
         e = nvs_entry_next(&it);
     }
     nvs_release_iterator(it);
-    memset(buf, 0, BUF_LEN);
+    mbedtls_platform_zeroize(buf, BUF_LEN);   /* NVS's values: tokens, Wi-Fi passwords */
     free(buf);
 }
 

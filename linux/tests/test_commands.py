@@ -509,7 +509,8 @@ def test_run_child_bounds_continuous_output_and_timeout(account, tmp_path, watch
         "    os.write(2, b'e' * 65536)"
     ))
     started = time.monotonic()
-    out, err, code, timed_out = Executor(account)._run_child(argv, str(tmp_path), 0.3)
+    # Long enough for a single-core board to start Python and fill both caps.
+    out, err, code, timed_out = Executor(account)._run_child(argv, str(tmp_path), 1.0)
     assert timed_out and code == -signal.SIGKILL
     assert len(out) == len(err) == 96 * 1024 + 1
     assert time.monotonic() - started < 3
@@ -536,7 +537,7 @@ def test_drop_in_returns_when_parent_exits_with_descendant_holding_pipes(account
                 pass
 
 
-REGISTER_METADATA = {"node_id": "homelink-abcdef", "display_name": "pi", "version": "0.1.0",
+REGISTER_METADATA = {"node_id": "gadget-abcdef", "display_name": "pi", "version": "0.1.0",
                      "model_id": "acme-robot", "model_name": "Acme Robot", "guide": "# Acme Robot\n"}
 
 
@@ -606,18 +607,6 @@ def test_registration_accounts_for_escaping_and_metadata(account, tmp_path, capl
 def test_registration_rejects_oversize_metadata_without_removing_builtins(account):
     with pytest.raises(ValueError, match="metadata and built-in"):
         Executor(account).specs(display_name="界" * 50000)
-
-
-def test_no_drop_in_registration_remains_byte_identical(account):
-    from musegadget.link_client import DeviceDescription, encode_message
-    device = DeviceDescription(commands=Executor(account).specs(**REGISTER_METADATA), **REGISTER_METADATA)
-    original = {"type": "req", "id": "0" * 36, "method": "link.register", "params": {
-        **REGISTER_METADATA, "platform": "linux", "device_family": "gadget",
-        "is_wakeup_supported": False, "commands_v2": COMMAND_SPECS,
-    }}
-    # Object-key order in the original wire is the register_params order.
-    original["params"] = DeviceDescription(commands=COMMAND_SPECS, **REGISTER_METADATA).register_params()
-    assert encode_message(device.register_message("0" * 36)) == encode_message(original)
 
 
 @pytest.mark.parametrize("uid, mode", [(12345, 0o644), (0, 0o664), (0, 0o646)])

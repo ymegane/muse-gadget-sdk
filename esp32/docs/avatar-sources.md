@@ -85,8 +85,17 @@ without the encoder, tools, or worker threads. See the
 Avatar sync reads the VM's Gadget API on `ServiceType::Gadget`
 (`noise_ctrl_req_open_gadget_api`): `GET /api/gadget/identity`, which needs
 the credential's `gadget.identity.read` scope. It uses `result.avatar.image` (the
-still's `light` URL, else its `dark` one) and `result.updated_ms`, which
-changes whenever the identity or any avatar file does, as the revision. The
+still's `dark` URL, the avatar on black like the screen around it, else its
+`light` one; with `CONFIG_MUSE_AVATAR_WHITE_MATTE`, `light` first, whose white
+background the matte makes transparent) and `result.updated_ms`, which
+changes whenever the identity or any avatar file does, as the revision. When
+the identity also lists `result.avatar.still_renditions`, avatar sync asks for
+the still's WebP copy instead, adding `&size=N&format=webp` to its URL, with N
+the smallest listed size that covers its 466-pixel decode (512 today), else the
+largest below it. So a still in another format, such as a large progressive
+JPEG, still shows. Without the list (older VMs), or when the longer URL doesn't
+fit, the URL is fetched as given. Every avatar sync build has the WebP decoder,
+so it never asks for `jpeg`. The
 parser accepts unknown fields and bounds the body to 8 KiB and the URL to 511
 bytes, and takes only URLs under `/api/gadget/identity/avatar?`. Invalid
 metadata leaves the current image intact. No `avatar`, or no `image` in it, can
@@ -99,16 +108,27 @@ off network failures from one minute to one hour with jitter. A voice or sleep
 interruption defers the check instead of losing a manual refresh. It never
 wakes the display or continues a download solely for polling.
 
-An unchanged path and nonempty revision skip the image download. Without a
-revision, the worker revalidates the bytes. A changed revision may require a
-validation download even if only animation assets or other identity fields,
-such as the name, changed. Identical decoded
-pixels avoid an image rewrite; a small metadata checkpoint preserves the newer
-reference across reboot.
+An unchanged path and nonempty revision skip the image download. Otherwise
+(a changed revision, which other identity fields such as the name also cause,
+or none) the worker asks for the still's first piece with `If-None-Match` and
+the shown image's ETag, when it has a strong one from the same URL (size and
+format included, so another copy downloads again): a `304`
+keeps that image and only records the new revision, so the identity read and
+one empty file reply replace the download. The ETag is saved with the cached
+image (cache format `MAVTR02`), so this holds across reboot. Slots saved before
+it (`MAVTR01`) still load, without an ETag, so the next change downloads once.
+Identical decoded pixels avoid an image rewrite; a small metadata checkpoint
+preserves the newer reference across reboot.
 
-Files are the URLs the identity hands out, fetched as given with Range
-requests on the Gadget API over the existing Noise session. Each range is at
-most 4 KiB and respects the board's response limit.
+Files are the URLs the identity hands out (the still with its copy's size and
+format), fetched with Range requests on the Gadget API over the existing Noise
+session. A `202` to the first piece means the VM is still making the copy: the
+worker tries again after its `Retry-After` (2 to 60 s, 5 without one), up to
+three times in a row, then falls back to the backoff above. Each range is at
+most 4 KiB and respects the board's response limit. Every piece has to carry
+the first piece's ETag: a still replaced mid-download fails that sync rather
+than mixing two images, and the next one starts over. (No `If-Range`: a miss
+would send the whole file in reply to a piece.)
 The loader accepts static WebP, at most 512 KiB encoded and 2048 pixels on either
 source edge. It scales directly into bounded output rather than allocating a
 full source-sized RGBA image. Opaque output is at most 466 × 466 RGB565. Images
@@ -142,7 +162,7 @@ Large allocations use PSRAM exclusively. The tracked image/decoder budget is
 1.5 MiB less encoded input and a 16 KiB allowance; prior live images remain
 counted. Admission also leaves 1 MiB of free PSRAM and requires at least 48 KiB
 of internal byte-addressable RAM, preserving the existing Noise DMA checks.
-A failed admission or decode keeps the last valid image.
+A failed admission or decode keeps the last valid image. With the white matte, a still that has no room beside the shown one replaces it through the built-in avatar instead (see [matting](avatar-background.md)).
 
 Selecting Built-in releases the personal pixel buffer once pending strip reads
 finish. The background worker then exits. It retains no polling timer or
@@ -156,6 +176,9 @@ both features are compiled in. Avatar sync does not depend on WASM. A mount
 failure never formats existing data; the mount owner checks the complete
 partition for erased bytes before initializing a blank one. Missing or unsafe
 storage degrades to RAM-only operation and reports that the avatar was not saved.
+A later idle refresh (the same revision, a 304 or the same picture again) saves
+the picture on screen from RAM, 15 min after the failure and then at doubling
+waits up to 4 h, so a boot without the network shows it.
 
 The private `.muse-avatar-v1` directory contains two bounded image slots and a
 small metadata checkpoint. These files stay below 1 MiB in total. Apps' file
@@ -245,10 +268,13 @@ standard CTest run includes the avatar UI and settings tests. Follow
 ## Phone animation development preview
 
 `CONFIG_MUSE_AVATAR_ANIMATIONS` is a separate, default-off build option. It
-requires avatar sync and the ESP32-S3. It reuses the bounded H.264 decoder,
-without enabling Phone camera, its full-screen view, a TCP listener, mDNS, or
-VP8. The preview renders decoded RGB565 frames through the existing home
-canvas and strip ownership protocol.
+requires avatar sync and the ESP32-S3, ESP32-S31 or ESP32-P4. All three
+reuse the bounded TinyH264 software decoder and scalar YUV-to-RGB565
+conversion; the P4's hardware H.264 encoder is not involved. The preview does
+not enable Phone camera, its full-screen view, a TCP listener, mDNS, or VP8. It
+renders decoded RGB565 frames through the existing home canvas and strip
+ownership protocol. The S3 clip player, format bounds, state selection, and
+resource ownership are shared rather than duplicated for the S31 and P4.
 
 **This is not full My Muse interaction parity.** The observed identity API
 supplies idle and work-family MP4s. The phone's internal manifest names more
@@ -261,7 +287,7 @@ clip's `light` and `dark` URLs.
 | Idle | Play the phone's idle clip; use the synced still if no valid decoded frame is available. |
 | Boot | Use a waking clip when supplied; otherwise use personal idle/still. |
 | Working during a voice call | Play a matching working clip when supplied. |
-| Listening/speaking | Keep the personal frame and existing state/level indicators; speaking adds gentle level-driven scale feedback. Suspend decoding to leave CPU for audio. |
+| Listening/speaking | Keep the personal frame and existing state/level indicators; speaking adds gentle level-driven scale feedback. Suspend decoding to leave CPU for audio. During a voice call the decoder and pack stay loaded for up to 60 seconds, so a working clip starts at once. With `CONFIG_MUSE_AVATAR_CALL_PLAYBACK=y` (off by default), the idle clip instead keeps playing through a voice call's listening and speaking phases, paced as below; voice notes still pause. |
 | Tap/petting | Apply a short bounce to the same personal image/video; repeated taps restart it. Keep video playback in its current role. |
 | Error/shutdown | Keep the personal image and existing state indicators. No unrelated character is substituted. |
 | Hidden home/sleep | Freeze the last personal frame. Brief Settings visits retain the decoder cursor; longer pauses release the decoder/pack while keeping one RGB frame. |
@@ -280,6 +306,24 @@ Enable both options in a local build fragment:
 CONFIG_MUSE_AVATAR_SYNC=y
 CONFIG_MUSE_AVATAR_ANIMATIONS=y
 ```
+
+For the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5, save those lines in a
+local `sdkconfig.avatar-motion` fragment and build from `esp32/`:
+
+```sh
+idf.py -B build-muse-waveshare-p4-lcd35-avatar-motion -DIDF_TARGET=esp32p4 \
+  -DSDKCONFIG=build-muse-waveshare-p4-lcd35-avatar-motion/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd35;sdkconfig.avatar-motion" build
+```
+
+Keep the normal SDK-token configuration. Check the P4 silicon revision first
+as described in [the P4 setup guide](../devices/waveshare-p4-lcd35.md); its
+standard overlay is for v3.x. This feature does not change partition offsets,
+format an existing filesystem, or need a C6 radio reflash. Reflashing without
+erasing NVS preserves pairing and Wi-Fi. The pack installer needs a writable
+`files` LittleFS volume: a mount failure on nonblank data is not permission to
+format it. Back up that data and obtain the owner's approval before repairing
+storage; the personal still remains the fallback in the meantime.
 
 With that development firmware on a paired board and My Muse selected, use
 Python with pyserial and a local ffmpeg build that includes libx264:
@@ -311,10 +355,10 @@ clips, 240 frames per clip, 32 KiB per access unit, and 1 MiB total. Dimensions
 are macroblock aligned and at most 240 pixels. The runtime separately limits
 H.264 dimensions and reference frames before picture allocation.
 
-A pack records the SHA-256 of the still's URL and the identity's
-`updated_ms`. Packs installed before avatar sync moved to the Gadget API, and
-any pack after an identity change such as a rename, report stale and need
-installing again. The cache adds the
+A pack records the SHA-256 of the still's URL (without a copy's size and
+format) and the identity's `updated_ms`. Packs installed before avatar sync
+moved to the Gadget API, and any pack after an identity change such as a
+rename, report stale and need installing again. The cache adds the
 paired-VM binding. All header, payload, clip, and frame lengths and checksums
 must validate before publication. A changed identity invalidates old animation
 content and falls back to the current personal still when available. A failed or
@@ -329,6 +373,32 @@ animation derivation on the Muse VM is **not implemented**. It needs a defined
 conversion/manifest contract and separate validation; do not modify the daily
 avatar prompt merely to hide this limitation.
 
+### Boards without a USB console or files partition
+
+The ESP-Mosaico has neither: its USB-C port carries ESP-Iris, whose bench
+console takes UI and settings lines but not the avatar tools' commands, and
+its Vibe Mode 0.2 layout has no files partition. There, convert MP4s you already have
+without an export manifest, and build the pack into the app:
+
+```sh
+python3 tools/muse/avatar_clips.py convert --unbound --directory /tmp/muse-clips --output /tmp/muse-preview.mav --edge 240 --fps 16 --clips idle waking working
+```
+
+with `idle.mp4`, `waking.mp4` and so on in that directory, then in the build
+directory's `sdkconfig`:
+
+```text
+CONFIG_MUSE_AVATAR_ANIMATIONS_PACK="/tmp/muse-preview.mav"
+```
+
+The built-in pack has no paired-VM binding and plays whatever the current
+avatar is, so rebuild after a daily avatar change. Clearing the avatar,
+unpairing or a factory reset doesn't remove it: the image carries your avatar,
+so don't give anyone a build with it. Each pack is still
+validated in full (every length and CRC) before decoding. On an ESP-Mosaico
+v1.2, a 240 px, 16 fps pack decoded in about 27 ms a frame at idle, keeping
+the clip's pace.
+
 ### Runtime and diagnostics
 
 Network reads, file operations, H.264 decoding, and color conversion run outside
@@ -336,9 +406,41 @@ the UI render callback. The UI consumes immutable, reference-counted RGB565
 frames; the decoder receives a scratch copy because it unescapes input in place.
 The source frame rate sets the playback timeline. Every predictive H.264 frame
 is decoded; an overdue picture can skip RGB conversion and publication to keep
-the clip at its intended speed. The worker yields between pictures.
-Hidden views freeze playback. Pauses over five seconds, sleep, and sustained
-voice activity release the decoder, compressed pack, and scratch buffer while
+the clip at its intended speed. When decoding falls behind at all (an S3
+decodes about 11 pictures a second during a voice call), at least every third
+picture is still shown and the timeline restarts there, so the clip plays at a
+lower rate instead of freezing; a decoder keeping up shows every picture.
+The worker yields between pictures.
+Loading a pack leaves 512 KiB of PSRAM free, and the decoder starts only with
+room above that for what it still has to allocate: the decoder by its own
+accounting (its pictures, macroblock storage and fixed state), the RGB565
+frames still to come and the scratch copy. A loop end or a clip switch
+budgets only those additional allocations, never the scratch and published
+frame already held, and waits with the pack loaded rather than reloading it
+from flash when room is short. A frame is shown only with room for it above
+the 512 KiB: a reader holding an older one (a console export) skips pictures
+rather than crossing it. Avatar sync, whose allocations keep a 1 MiB
+reserve, asks the clip worker to release the decoder, pack and scratch for
+each attempt, so a looping clip cannot starve it; one RGB frame stays
+published unless an attempt needs its room, when the still shows instead,
+and playback resumes after. A matte retry, a pixel pack load or upload ask
+only when that release makes their room. A pack upload stops a playing clip
+before it stages. A pack that finds too little memory free to load (a voice
+note's recording holds it) is tried again later, as a decoder that can't
+start is; a missing or damaged pack stays off.
+Opt-in call playback (`CONFIG_MUSE_AVATAR_CALL_PLAYBACK`, off by default)
+keeps the idle clip moving through a voice call's listening and speaking
+phases. Decode starts are paced at the lower of 8 fps and the clip rate,
+every reference picture is still decoded, and a slow decode is followed by
+at least 20 ms of rest before the next start, so a 16 fps clip plays at
+half speed and call audio keeps its CPU. Voice notes still pause playback.
+Avatar sync, pixel pack, upload and video yields stop the clip worker
+first, exactly as outside a call, and playback resumes after; a video view
+opening during a paced rest stops it before another picture is decoded.
+Hidden views freeze playback. Pauses over five seconds (60 seconds during a
+voice call; at once when a video view opens), sleep, and sustained voice
+activity release the decoder,
+compressed pack, and scratch buffer while
 retaining one RGB565 frame (at most 115,200 bytes). It bridges the next warm-up,
 so returning from Settings does not briefly show the differently framed still.
 Source/binding changes and disabling playback make old frames unavailable;
@@ -379,6 +481,11 @@ avatar directory. The prior still-cache layout remains unchanged. Clear saved
 avatar also removes the animation pack. No partition changes are required.
 
 ### Validation and remaining release gates
+
+The [S3 2.06 fixes and hardware validation](avatar-validation-s3-206.md) cover
+bounded image admission, PSRAM placement and software H.264 playback through the
+real home UI. That playback check uses a synthetic constrained-baseline clip;
+it is not evidence of phone-animation parity or per-frame transparency.
 
 On the Waveshare 1.75C, the current two-clip 192-pixel CRF 20 pack is 401,067
 bytes. Two 10-second samples produced 19.97–20.04 decoded pictures/s at the

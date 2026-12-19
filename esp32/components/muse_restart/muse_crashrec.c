@@ -123,18 +123,30 @@ void esp_task_wdt_isr_user_handler(void)
 void __real_esp_panic_handler(panic_info_t *info);
 
 /* Another recorder's turn in the one panic wrapper the link allows, after the
- * crash record and before ESP-IDF's handler (main/error_report.c defines it
- * when CONFIG_HOMEHUB_ERROR_REPORT is on). Weak: nothing by default. */
+ * crash record and before ESP-IDF's handler. With CONFIG_HOMEHUB_ERROR_REPORT
+ * on, the crash report's implementation defines it (main/error_report.c or a
+ * PRODUCT_ERROR_REPORT_COMPONENT), in any of its files: a default here would
+ * satisfy the link, and a hook in a file nothing else needs would be left out.
+ * Off, it does nothing. */
+#if CONFIG_HOMEHUB_ERROR_REPORT
+void muse_crashrec_panic_hook(panic_info_t *info);
+#else
 void __attribute__((weak)) muse_crashrec_panic_hook(panic_info_t *info)
 {
     (void)info;
 }
+#endif
 #if CONFIG_IDF_TARGET_ESP32S31
 void muse_faultlog_on_panic(panic_info_t *info);   /* muse_faultlog.c */
 #endif
 
+void __attribute__((weak)) IRAM_ATTR muse_crashrec_board_panic(void)
+{
+}
+
 void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
 {
+    muse_crashrec_board_panic();
     /* The first panic of a boot only (a panic inside the panic handler keeps
      * the first one's record). */
     if (s_rtc.magic == MUSE_CRASHREC_MAGIC && s_rtc.check == muse_crashrec_sum(&s_rtc) && !s_rtc.fresh) {

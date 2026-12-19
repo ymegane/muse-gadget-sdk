@@ -52,10 +52,17 @@ static ssize_t esp_tls_conn_read(esp_tls_t *, char *out, size_t n) {
 }
 static void esp_tls_conn_destroy(esp_tls_t *) {}
 
+#include "noise_device_key_auth.h"
+
 // These are extracted from the checked-out production source by the runner.
 #include "noise_reconnect.inc"
 #include "noise_upgrade.inc"
 static void note_attempt_failed(const char *) {}
+// noise_control.h's hook (noise_ctrl_set_vm_unreachable_cb()), counted.
+typedef void (*noise_ctrl_vm_unreachable_cb)(void);
+static unsigned unreachable_calls;
+static void record_unreachable(void) { unreachable_calls++; }
+static noise_ctrl_vm_unreachable_cb s_vm_unreachable_cb = record_unreachable;
 static session_result_t upgrade_result(esp_tls_t *tls) {
 #include "noise_upgrade_result.inc"
     return SESSION_OK;
@@ -99,6 +106,29 @@ static void test_upgrade_status_classification(void) {
     expect_status("HTTP/1", SESSION_FAILED);
 }
 
+// A 502, 503 or 504 is a plain failure for the backoff; it also tells the app
+// to wake the session's VM. Nothing else does, not another 5xx either.
+static void test_an_unreachable_vm_is_handed_over_to_wake(void) {
+    unreachable_calls = 0;
+    expect_status("HTTP/1.1 502 Bad Gateway\r\n\r\n", SESSION_FAILED);
+    CHECK(unreachable_calls == 1, "502: %u wake hand-overs", unreachable_calls);
+    expect_status("HTTP/1.1 503 Service Unavailable\r\n\r\n", SESSION_FAILED);
+    CHECK(unreachable_calls == 2, "503: %u wake hand-overs", unreachable_calls);
+
+    const char *others[] = {
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n", "HTTP/1.1 401 Unauthorized\r\n\r\n",
+        "HTTP/1.1 403 Forbidden\r\n\r\n", "HTTP/1.1 404 Not Found\r\n\r\n", "not http\r\n\r\n", "HTTP/1",
+        "HTTP/1.1 500 Internal Server Error\r\n\r\n", "HTTP/1.1 505 HTTP Version Not Supported\r\n\r\n",
+    };
+    for (const char *response : others) {
+        reply = response;
+        reply_pos = 0;
+        now = 0;
+        (void)upgrade_result(nullptr);
+    }
+    CHECK(unreachable_calls == 2, "other answers handed over %u", unreachable_calls - 2);
+}
+
 static void test_reconnect_policy_requests_vm_refresh_after_short_failures(void) {
     uint32_t backoff = 1000;
     uint8_t failures = 0;
@@ -139,11 +169,57 @@ static void test_reconnect_policy_auth_failure_uses_long_backoff(void) {
     CHECK(failures == 0, "auth failure should reset generic failures");
 }
 
+// Device-key results (close codes, VM proof, attestation, time) take their
+// own backoff, never request a VM refresh, and reset network failure counts.
+static void test_reconnect_policy_device_auth_results(void) {
+    const struct {
+        session_result_t session;
+        noise_device_key_auth_result_t device;
+    } cases[] = {
+        {SESSION_DEVICE_KEY_UNKNOWN, NOISE_DEVICE_KEY_AUTH_KEY_UNKNOWN},
+        {SESSION_DEVICE_KEY_REVOKED, NOISE_DEVICE_KEY_AUTH_KEY_REVOKED},
+        {SESSION_DEVICE_STORE_LOCKED, NOISE_DEVICE_KEY_AUTH_STORE_LOCKED},
+        {SESSION_DEVICE_REJECTED, NOISE_DEVICE_KEY_AUTH_REJECTED},
+        {SESSION_DEVICE_AUTH_UNAVAILABLE, NOISE_DEVICE_KEY_AUTH_UNAVAILABLE},
+        {SESSION_VM_PROOF_MISMATCH, NOISE_DEVICE_KEY_AUTH_VM_PROOF_MISMATCH},
+        {SESSION_DEVICE_HANDSHAKE_INVALID, NOISE_DEVICE_KEY_AUTH_HANDSHAKE_INVALID},
+        {SESSION_ATTESTATION_FAILED, NOISE_DEVICE_KEY_AUTH_ATTESTATION_FAILED},
+        {SESSION_TIME_UNTRUSTED, NOISE_DEVICE_KEY_AUTH_TIME_UNTRUSTED},
+        {SESSION_DEVICE_KEY_UNUSABLE, NOISE_DEVICE_KEY_AUTH_KEY_UNUSABLE},
+        {SESSION_DEVICE_AUTH_LOCAL_ERROR, NOISE_DEVICE_KEY_AUTH_LOCAL_ERROR},
+    };
+    for (const auto &c : cases) {
+        CHECK(session_result_for(c.device) == c.session, "%s maps to its session result",
+              noise_device_key_auth_result_name(c.device));
+        CHECK(device_auth_result_of(c.session) == c.device, "%s maps back",
+              noise_device_key_auth_result_name(c.device));
+        for (uint32_t streak : {1u, 2u, 3u, 50u}) {
+            s_device_auth_streak = streak;
+            uint32_t backoff = 1000;
+            uint8_t failures = 2;
+            CHECK(update_reconnect_policy(c.session, 10, &backoff, &failures) == 0,
+                  "%s must not request a VM refresh", noise_device_key_auth_result_name(c.device));
+            CHECK(backoff == noise_device_key_auth_retry_delay_ms(c.device, streak),
+                  "%s streak %u backoff=%u", noise_device_key_auth_result_name(c.device),
+                  (unsigned)streak, (unsigned)backoff);
+            CHECK(failures == 0, "device results reset the short-failure count");
+        }
+    }
+    CHECK(session_result_for(NOISE_DEVICE_KEY_AUTH_IO_FAILED) == SESSION_FAILED, "I/O is network");
+    CHECK(session_result_for(NOISE_DEVICE_KEY_AUTH_CLOSED) == SESSION_FAILED, "close is network");
+    CHECK(session_result_for(NOISE_DEVICE_KEY_AUTH_OK) == SESSION_OK, "ok");
+    CHECK(device_auth_result_of(SESSION_AUTH_FAILED) == NOISE_DEVICE_KEY_AUTH_OK,
+          "bearer rejection is not a device-auth result");
+    s_device_auth_streak = 0;
+}
+
 int main(void) {
+    test_reconnect_policy_device_auth_results();
     test_reconnect_policy_requests_vm_refresh_after_short_failures();
     test_reconnect_policy_resets_after_stable_session();
     test_reconnect_policy_auth_failure_uses_long_backoff();
     test_upgrade_status_classification();
+    test_an_unreachable_vm_is_handed_over_to_wake();
     CHECK(classification_failures == 0, "%u HTTP auth classification cases failed",
           classification_failures);
     return 0;

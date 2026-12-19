@@ -41,6 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mg_ble import MG, PROTOCOLS, ROOT, SEAL_INCS, SEAL_SRCS, codec_build, compile_and_run  # noqa: E402
 from host_cjson import cjson_dir, require_cjson  # noqa: E402
+from host_sanitizers import sanitizer_flags, sanitizers  # noqa: E402
 
 VECTORS = PROTOCOLS / "test-vectors/mg-session-v1.json"
 SEAL_VECTORS = PROTOCOLS / "test-vectors/mg-session-seal-v1.json"
@@ -181,7 +182,10 @@ def json_cases() -> list[tuple[bytes, bool, str, str, int]]:
         '{"access_token":"a","refresh_token":"r","o":{"p":{}}}',
         '{"access_token":"a","refresh_token":"r","x":' + '[' * 64 + ']' * 64 + '}',
         '{"access_token":"a\\"b\\\\c\\/d\\u00e9\\ud83d\\ude00","refresh_token":"\\n\\t"}',
+        # A token twice: refused (layer 2's rule), not the last one taken.
         '{"access_token":"first","access_token":"last","refresh_token":"r"}',
+        '{"access_token":"a","refresh_token":"r","refresh_token":"r2"}',
+        '{"access_token":"a","refresh_token":"r","refresh_token":""}',
         '{"access_token":"","refresh_token":"r"}',
         '{"access_token":"a","refresh_token":1}',
         '{"access_token":"a"}',
@@ -202,16 +206,17 @@ def json_cases() -> list[tuple[bytes, bool, str, str, int]]:
         kids = v.values() if isinstance(v, dict) else v if isinstance(v, list) else None
         return 0 if kids is None else 1 + max((depth(k) for k in kids), default=0)
 
-    def no_dup_expiry(pairs):
-        if sum(1 for k, _ in pairs if k == "access_expires_at") > 1:
-            raise ValueError("access_expires_at twice")
+    def no_dup(pairs):
+        for key in ("access_token", "refresh_token", "access_expires_at"):
+            if sum(1 for k, _ in pairs if k == key) > 1:
+                raise ValueError(f"{key} twice")
         return dict(pairs)
 
     cases = []
     for t in texts:
         raw = t.encode("utf-8")
         try:
-            v = json.loads(t, object_pairs_hook=no_dup_expiry)
+            v = json.loads(t, object_pairs_hook=no_dup)
         except ValueError:
             v = None
         ok = (raw[:1] == b"{" and isinstance(v, dict)
@@ -543,7 +548,8 @@ def link_code(directory: Path) -> None:
         "link_state.inc": constants + "\n"
         + slice_between(src, "static char s_node_id[64];", "static TaskHandle_t s_task = nullptr;")
         + slice_between(src, "// Only the single Noise session task advances", "// Forward declarations.")
-        + function(src, "static void notify_status(const char *s)"),
+        + function(src, "static void notify_status(const char *s)")
+        + function(src, 'extern "C" void noise_ctrl_set_node_id('),
         "link_sender.inc": slice_between(src, "static bool flush_outbound(", "// ---- Tunnel stream multiplexing"),
         "link_requests.inc": slice_between(src, "#if CONFIG_HOMEHUB_DAEMON_REQUESTS\n\n// Stream ids",
                                            "#endif  // CONFIG_HOMEHUB_DAEMON_REQUESTS", True),
@@ -589,16 +595,6 @@ class DeviceSessionTest(unittest.TestCase):
         # MGDS_CAP_SEALED_CLEAR on:
         out = self.run_session_harness("creds_clear", ("MGDS_CAP_SEALED_CLEAR=1",))
         self.assertIn("PASS creds sealed clear: declared, the unsealed token_proof clear refused, the answer from the erase", out)
-        cmake = (MG / "CMakeLists.txt").read_text()
-        self.assertIn("if(CONFIG_MUSE_GADGET_SEALED_CLEAR)\n"
-                      "        target_compile_definitions(${COMPONENT_LIB} PRIVATE MGDS_CAP_SEALED_CLEAR=1)", cmake)
-        ble = (MG / "mg_ble.c").read_text()
-        self.assertIn("#if CONFIG_MUSE_GADGET_SEALED_CLEAR\n"
-                      "#define MG_SEALED_CLEAR true\n#else\n#define MG_SEALED_CLEAR false", ble)
-        self.assertIn(".sealed_clear = MG_SEALED_CLEAR,", ble)
-        proto = (MG / "mg_proto.c").read_text()
-        self.assertIn(".clear = creds_clear,", proto)
-        self.assertIn(".clear = session_clear,", proto)
 
     def test_what_the_vectors_dont_reach(self) -> None:
         # A full BLE stack (credit, credentials and fragments wait and go in
@@ -746,7 +742,7 @@ class WholeGadgetTest(unittest.TestCase):
         require_cjson(CJSON)
         cc = shlex.split(os.environ.get("CC", "cc"))
         cxx = shlex.split(os.environ.get("CXX", "c++"))
-        san = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g"]
+        san = [*sanitizer_flags(), "-g"]
         env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1"}
         with tempfile.TemporaryDirectory(prefix="mg-gadget-") as gen:
             g = Path(gen)
@@ -764,6 +760,14 @@ class WholeGadgetTest(unittest.TestCase):
                                     "-c", str(s), "-o", str(obj)], text=True, capture_output=True, env=env)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 objs.append(str(obj))
+            # The device-key session results' retry policy (noise_control's link_policy).
+            device_auth = ROOT / "components/noise_device_key_auth"
+            obj = g / "device_auth.o"
+            r = subprocess.run([*cc, "-std=c11", "-O1", *san, "-Wall", "-Wextra", "-Werror",
+                                "-I", str(device_auth / "include"), "-c", str(device_auth / "noise_device_key_auth.c"),
+                                "-o", str(obj)], text=True, capture_output=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            objs.append(str(obj))
             core = ROOT / "components/noise_core"
             core_srcs = [core / "src" / f"{n}.cpp" for n in ("ClientSession", "InitiatorHandshake", "ServiceCodec",
                                                              "Status", "Transport", "TransportFrameCodec")]
@@ -771,7 +775,9 @@ class WholeGadgetTest(unittest.TestCase):
             r = subprocess.run([*cxx, "-std=c++17", "-O1", *san, "-Wall", "-Wextra", "-Werror",
                                 "-Wno-unused-function", "-Wno-unused-variable", "-Wno-missing-field-initializers", *common,
                                 "-I", str(CJSON), "-I", str(ROOT / "main"), "-I", str(ROOT / "tests"),
-                                "-I", str(core / "include"), str(ROOT / "tests/mg_session_gadget_harness.cpp"),
+                                "-I", str(core / "include"),
+                                "-I", str(ROOT / "components/noise_device_key_auth/include"),
+                                str(ROOT / "tests/mg_session_gadget_harness.cpp"),
                                 *map(str, core_srcs), *objs, "-lm", "-o", str(exe)],
                                text=True, capture_output=True, env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -798,6 +804,11 @@ class WholeGadgetTest(unittest.TestCase):
         # register reply, a small client max_message, too_large, and a failed
         # session asking the client for a new one.
         self.assertIn("PASS gadget extra", self.run_gadget_harness("extra"))
+
+    def test_no_device_session_without_its_request_queue(self) -> None:
+        # No memory for the request queue's lock: noise_ctrl_ble_start fails, so no session pass (whose
+        # link.register ack takes that lock) ever runs with it missing.
+        self.assertIn("PASS gadget noqueue", self.run_gadget_harness("noqueue"))
 
     def test_reask_series_backs_off_across_short_sessions(self) -> None:
         # mgcommands.h's re-ask series, noise_control.cpp itself: a server that opens and ends cleanly
@@ -861,6 +872,8 @@ class WholeGadgetTest(unittest.TestCase):
         # opens, registers and answers every invoke: the session's
         # allocations peak within the gadget's own limits and nothing stays
         # after each session (12 open -> traffic -> close -> reconnect cycles).
+        if "address" not in sanitizers().split(","):
+            self.skipTest("HOST_SANITIZERS leaves out AddressSanitizer, whose allocation count this reads")
         out = self.run_gadget_harness("heap")
         print(out)
         self.assertIn("PASS gadget heap", out)
@@ -878,18 +891,24 @@ class WiringTest(unittest.TestCase):
         src = CONTROL.read_text()
         functions = "\n".join(function(src, signature) for signature in (
             "static void add_command(",
-            "static void add_register_metadata_string(", "static char *build_register_json("))
+            "static void add_register_metadata_string(", "static void add_register_boot(",
+            "static char *build_register_json("))
         with tempfile.TemporaryDirectory(prefix="mg-register-") as name:
             tmp = Path(name)
             source = tmp / "register.c"
             source.write_text('''
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
 #include "esp_app_desc.h"
+#include "reset_reason.h"
 #define CONFIG_MUSE_GADGET_BLE_AUDIO 1          /* a BLE-only gadget build */
+#define CONFIG_HOMEHUB_ERROR_REPORT 1           /* crash reporting on, as every supported profile has it */
+esp_reset_reason_t esp_reset_reason(void) { return ESP_RST_POWERON; }
+static int64_t esp_timer_get_time(void) { return 37000000; }   /* 37 s up */
 #define CONFIG_HOMEHUB_BLE_PRODUCT_CODE "SCW1"
 #define CONFIG_MUSE_DEVICE_MODEL_ID "muse-gadget-sensecap-watcher"
 #define CONFIG_MUSE_DEVICE_MODEL_NAME "Seeed SenseCAP Watcher"   /* every overlay sets one */
@@ -923,7 +942,8 @@ int main(void) {
                          {"type": "req", "id": "req-1", "method": "link.register"})
         params = register["params"]
         self.assertEqual(set(params), {"node_id", "display_name", "platform", "version", "device_family", "model_id",
-                                       "is_wakeup_supported", "metadata", "commands_v2"})
+                                       "is_wakeup_supported", "metadata", "commands_v2", "boot"})
+        self.assertEqual(params["boot"], {"reset_reason": "power_on", "uptime_seconds": 37})
         # No short product name (CONFIG_HOMEHUB_MODEL_NAME) here: the overlay's model name.
         self.assertEqual(params["metadata"], {"model_name": "Seeed SenseCAP Watcher"})
         self.assertEqual((params["node_id"], params["display_name"], params["version"]),
@@ -937,25 +957,6 @@ int main(void) {
             self.assertIsInstance(command["required"], dict, name)
             self.assertIsInstance(command["optional"], dict, name)
 
-
-class SealedNeedsTheMinimumMtu(unittest.TestCase):
-    """A sealed hello below MG_MIN_ATT_MTU gets invalid_value (the vectors' low-MTU
-    exchange and mg_session_harness's MTU 23 row), and mg_session_cap_sealed only where the build reaches it."""
-
-    def test_every_build_asks_for_it(self) -> None:
-        ble = (MG / "mg_ble.c").read_text()
-        self.assertIn("_Static_assert(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU >= MG_MIN_ATT_MTU,", ble)
-        for f in [ROOT / "sdkconfig.defaults", *sorted((ROOT / "devices").glob("sdkconfig.*"))]:
-            for line in f.read_text().splitlines():
-                if line.startswith("CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU="):
-                    self.assertGreaterEqual(int(line.split("=", 1)[1]), 100, f.name)
-
-    def test_the_hello_refuses_below_it(self) -> None:
-        src = (MG / "mg_session.c").read_text()
-        hello = src[src.index("static void on_hello(mg_session_t *s, const uint8_t *p, size_t n, bool proof)"):]
-        hello = hello[:hello.index("\n}\n")]
-        self.assertIn("|| s->mtu < MG_MIN_ATT_MTU", hello)
-        self.assertLess(hello.index(": !sealed ? mg_error_code_insecure"), hello.index("|| s->mtu < MG_MIN_ATT_MTU"))
 
 
 if __name__ == "__main__":

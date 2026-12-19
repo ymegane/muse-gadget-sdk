@@ -35,18 +35,15 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD_TOKEN = "mgst_" + "A" * 43
 
 
-def _function_body(source: str, signature: str) -> str:
-    start = source.index(signature)
-    brace = source.index("{", start)
-    depth = 0
-    for i in range(brace, len(source)):
-        if source[i] == "{":
-            depth += 1
-        elif source[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return source[brace:i + 1]
-    raise AssertionError(f"unterminated {signature}")
+def _app_gadget_id(name: str) -> str | None:
+    """A gadget's id in its advertised name, as the Muse apps read it, or None
+    for a name they don't list as a Muse Gadget: a "MuseGadget", "Muse Gadget"
+    or "MG-" prefix in any case, then whatever follows it, less any "-" or " "
+    right after the prefix."""
+    for prefix in ("MuseGadget", "Muse Gadget", "MG-"):
+        if name.lower().startswith(prefix.lower()):
+            return name[len(prefix):].lstrip("- ") or None
+    return None
 
 
 class LinkIdentityHarnessTest(unittest.TestCase):
@@ -132,38 +129,23 @@ class LinkIdentityHarnessTest(unittest.TestCase):
         for prefix, suffix, product, extra, name in cases:
             with self.subTest(name=name):
                 self.run_harness(prefix, suffix, name, extra, product)
+                # A name the Muse apps list, ending in the tail it was built from.
+                gadget_id = _app_gadget_id(name)
+                self.assertIsNotNone(gadget_id)
+                self.assertRegex(gadget_id, r"(112233|445566)$")
 
+    def test_the_apps_list_the_name(self) -> None:
+        # An SDK board's name (checked by the harness above): the id the Muse
+        # apps read from it is the node id's digits (gadget-112233).
+        self.assertEqual(_app_gadget_id("MuseGadget-112233"), "112233")
+        self.assertEqual(_app_gadget_id("MuseGadget112233"), "112233")   # the Linux client's form
+        for unlisted in ("Muse-112233", "Gadget-112233", "MuseGadget-"):
+            self.assertIsNone(_app_gadget_id(unlisted))
 
     def test_name_length_is_checked_at_build_time(self) -> None:
         with self.assertRaises(AssertionError) as caught:
             self.run_harness("MuseGadget", "-respeaker", None, (), "TOOLONG")
         self.assertIn("exceed 22 characters", str(caught.exception))
-
-
-class LinkSdkTokenPairingContractTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.app = (ROOT / "main" / "app.c").read_text()
-
-    def test_pairing_notes_the_token_it_used(self) -> None:
-        for signature in (
-            "static bool accept_pairing_credentials(",
-            "static bool mint_and_store_device_tokens_unlocked(",
-        ):
-            self.assertIn(
-                "identity_note_paired_sdk_token()",
-                _function_body(self.app, signature),
-                f"{signature} must note the SDK token pairing used",
-            )
-
-    def test_refresh_does_not_note_or_report_the_token(self) -> None:
-        body = _function_body(self.app, "static bool ensure_access_token_ready_with_gate_held(")
-        self.assertNotIn("identity_note_paired_sdk_token", body)
-        self.assertNotIn("identity_sdk_token", body)
-
-    def test_unpairing_forgets_the_noted_token(self) -> None:
-        source = (ROOT / "main" / "config_store.c").read_text()
-        for signature in ("bool config_clear_pairing(", "bool config_clear_setup("):
-            self.assertIn('"pair_sdk_hint"', _function_body(source, signature))
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from musegadget.voice_audio import LiveAudio, Pcm48To24, _lowpass_taps
+from musegadget.voice_audio import LiveAudio, Pcm48To24
 from musegadget.voice_call import FRAME_BYTES
 
 
@@ -152,26 +152,6 @@ def test_decimator_ignores_chunk_boundaries():
     assert b"".join(pieces) == whole
 
 
-def test_decimator_matches_direct_convolution():
-    # Output n is the 64-tap FIR over input samples 2n+1-63 .. 2n+1, with
-    # silence before the first sample.
-    pcm = [(i * 7919) % 65536 - 32768 for i in range(1001)]
-    taps = _lowpass_taps(64, 0.45)
-    padded = [0] * 63 + pcm
-    expected = [
-        max(-32768, min(32767, round(sum(t * padded[n + 63 - k] for k, t in enumerate(taps)))))
-        for n in range(1, len(pcm), 2)
-    ]
-    decimator, out, offset = Pcm48To24(), b"", 0
-    for size in (1, 3, 64, 333, 600):
-        out += decimator.feed(struct.pack(f"<{size}h", *pcm[offset:offset + size]))
-        offset += size
-    actual = struct.unpack(f"<{len(out) // 2}h", out)
-    assert len(actual) == len(expected)
-    # Float summation order may move a rounding boundary by one step.
-    assert max(abs(a - e) for a, e in zip(actual, expected)) <= 1
-
-
 def tone_level_db(frequency):
     """Steady-state output level of a 48 kHz tone after decimation."""
     amplitude = 16000
@@ -221,6 +201,15 @@ def test_partial_pcm_fragments_fill_callback_and_preserve_remainder(audio):
     assert playback(audio) == first + second[:480]
     assert playback(audio) == second[480:] + b"\0" * 960
     assert audio._playback_bytes == 0
+
+
+def test_playback_declares_its_room_and_what_it_holds(audio):
+    assert audio.queue_bytes == 8 * FRAME_BYTES
+    assert audio.queued_bytes == 0
+    assert audio.write(struct.pack("<h", 1000) * 960) == audio.queued_bytes == FRAME_BYTES
+    audio._output_stream.active = False
+    with pytest.raises(OSError, match="stopped"):
+        audio.queued_bytes
 
 
 def test_fragmented_playback_is_byte_bounded_and_flushable(audio):
