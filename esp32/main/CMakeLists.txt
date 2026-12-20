@@ -40,6 +40,7 @@ set(GADGET_SRCS
     "ota.c"
     "image_fetch.c"
     "session_image.c"
+    "sound_play.c"
     "mg_face.c"
     "mg_face_core.c"
     "mg_face_jpeg.c"
@@ -252,6 +253,11 @@ idf_component_register(
     PRIV_INCLUDE_DIRS "../avatar" "../../xplat/ble_commands/include"
     REQUIRES ${GADGET_REQUIRES}
 )
+
+if(CONFIG_MUSE_WIFI_PORTAL)
+    target_sources(${COMPONENT_LIB} PRIVATE "wifi_portal.c" "portal_wire.c" "portal_server.c")
+    target_add_binary_data(${COMPONENT_LIB} "wifi_portal.html" TEXT)
+endif()
 
 # Apply only to main; the selected component exports the include directories.
 if(control_component)
