@@ -143,3 +143,12 @@ CONFIG_ESP_WIFI_RX_BA_WIN=6
 # free about 600 KB, and a 512 KB reserve leaves room to spare.
 CONFIG_MUSE_VOICE_SESSION_COMPACT_BUFFERS=y
 CONFIG_MUSE_AVATAR_SYNC_PSRAM_RESERVE_KB=512
+
+# WebAssembly apps get free PSRAM beyond a 1 MB reserve and need at least 1 MB of
+# it (app.run: 2 MB free). After Link and Muse connect about 1.9 MB was free,
+# and the synced avatar decoded at 466 px took 432 KB of that. The 320x240
+# panel shows it at 160 px and never above 240, so decode it to 240 px
+# (about 115 KB): about 2.2 MB stays free and apps start. A cached 466 px still
+# is refused and fetched again at the new size, and an installed pixel pack is
+# bound to the old still's URL, so it needs compiling and installing again.
+CONFIG_MUSE_AVATAR_SYNC_MAX_EDGE=240

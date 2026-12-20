@@ -13,8 +13,19 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* The most avatar_webp_decode takes: output edge (opaque) and source edge. */
+#if defined(__has_include)
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#endif
+
+/* The most avatar_webp_decode takes: output edge (opaque) and source edge.
+ * Small screens lower the edge with CONFIG_MUSE_AVATAR_SYNC_MAX_EDGE. */
+#ifdef CONFIG_MUSE_AVATAR_SYNC_MAX_EDGE
+#define AVATAR_WEBP_MAX_EDGE CONFIG_MUSE_AVATAR_SYNC_MAX_EDGE
+#else
 #define AVATAR_WEBP_MAX_EDGE 466
+#endif
 #define AVATAR_WEBP_MAX_SOURCE 2048
 
 typedef struct {
@@ -23,12 +34,6 @@ typedef struct {
     size_t peak_bytes;
     const char *error;
 } avatar_webp_result_t;
-
-#if defined(__has_include)
-#if __has_include("sdkconfig.h")
-#include "sdkconfig.h"
-#endif
-#endif
 
 /* Internal avatar allocation reserve, shared by admission and the ESP-IDF
  * allocator's checks. Boards that keep a large firmware image in PSRAM (XIP)
