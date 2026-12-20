@@ -675,7 +675,13 @@ static void kick(void) {
 #if PIXEL_WORKER_PARKS
             bool started=worker_start();
 #else
+#if CONFIG_MUSE_PIXEL_WORKER_PSRAM_STACK
+            /* Its stack in PSRAM (it never maps flash; Kconfig help), internal if PSRAM is out. */
+            bool started=xTaskCreateWithCaps(worker,"pixel_avatar",WORKER_STACK,NULL,2,NULL,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)==pdPASS ||
+                         xTaskCreateWithCaps(worker,"pixel_avatar",WORKER_STACK,NULL,2,NULL,WORKER_CAPS)==pdPASS;
+#else
             bool started=xTaskCreateWithCaps(worker,"pixel_avatar",WORKER_STACK,NULL,2,NULL,WORKER_CAPS)==pdPASS;
+#endif
 #endif
             if(!started) {
                 unsigned delay=atomic_load(&s_start_delay);
