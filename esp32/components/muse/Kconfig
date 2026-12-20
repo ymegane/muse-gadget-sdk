@@ -43,6 +43,17 @@ menu "Muse"
             everything else while an avatar downloads and decodes. Boards
             that keep a large firmware image in PSRAM (XIP) can lower it.
 
+    config MUSE_AVATAR_SYNC_MAX_EDGE
+        int "Largest edge of the decoded avatar (px)"
+        depends on MUSE_AVATAR_SYNC
+        range 64 466
+        default 466
+        help
+            The synced still is decoded to at most this many pixels a side
+            and stays in PSRAM at 2 bytes a pixel (466: about 432 KB). A
+            small screen can lower it to its own height (240 on a 320x240
+            panel: about 115 KB), leaving that PSRAM for WebAssembly apps.
+
     config MUSE_AVATAR_WHITE_MATTE
         bool "Remove uniform white personal-avatar backgrounds (experimental)"
         depends on MUSE_AVATAR_SYNC

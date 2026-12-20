@@ -9,6 +9,7 @@
  * limitations under the License.
  */
 #include "avatar_cache.h"
+#include "avatar_webp.h"   /* AVATAR_WEBP_MAX_EDGE */
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,7 +38,7 @@ void avatar_cache_header_init(avatar_cache_header_t *h, uint32_t sequence,
 }
 bool avatar_cache_header_valid(const avatar_cache_header_t *h, const uint8_t binding[32]) {
     return !memcmp(h->magic, "MAVTR02", 8) && !memcmp(h->binding, binding, 32) &&
-           h->width > 0 && h->width <= 466 && h->height > 0 && h->height <= 466 &&
+           h->width > 0 && h->width <= AVATAR_WEBP_MAX_EDGE && h->height > 0 && h->height <= AVATAR_WEBP_MAX_EDGE &&
            h->bytes == h->width * h->height * 2 &&
            memchr(h->identity.path, 0, sizeof(h->identity.path)) && h->identity.path[0] &&
            memchr(h->identity.revision, 0, sizeof(h->identity.revision)) &&
